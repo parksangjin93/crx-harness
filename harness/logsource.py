@@ -47,6 +47,62 @@ def split_source(text: str) -> tuple[str, str]:
     return "---", text
 
 
+# 커널 printk 타임스탬프. 줄 맨 앞이 아닌 "중간"에서 보이면, 커널 메시지가
+# 앱 로그 한 줄을 쪼개고 끼어든 것이다 (2026-11-23 실측, ACC 차단 반복으로
+# SD 가 dirty 일 때 마운트 순간 찍히는 FAT-fs 경고):
+#   dvr: (ExtProbe) DISK_Partition INF[   33.055449] FAT-fs (mmcblk0p1): Volume was ...
+#   O : find /dev/mmcblk0p1          <- 잘린 뒷부분이 출처 태그 없이 다음 줄로 밀림
+# 이대로면 "DISK_Partition INFO : find /dev/mmcblk0p1" CHECK 가 그 부팅에서 놓친다.
+KMSG_MID_RE = re.compile(r"\[\s*\d+\.\d{6}\]\s")
+
+
+class KmsgSplicer:
+    """
+    판정용 줄에서 끼어든 커널 메시지를 떼어내고, 잘린 앱 로그를 다시 잇는다.
+
+    끼어든 지점 앞부분(head)은 다음 줄까지 보류한다. 다음 줄이 출처 태그도
+    커널 타임스탬프도 없는 줄이면 head 의 뒷부분으로 보고 이어 붙이고,
+    아니면 head 를 그대로 내보낸다. 원본 로그 파일은 건드리지 않는다.
+
+    커널 줄이 한 줄 더 끼는 경우도 있다 (crx3212 실측):
+      dvr: (ExtProbe) DISK_Pa[   31.924474]
+      [   31.924474] ## Apply Video_1 57 (0ms) ##
+      rtition INFO : find /dev/mmcblk0p1
+    그래서 커널 타임스탬프로 시작하는 줄은 통과시키고 head 를 계속 보류한다
+    (최대 KEEP_LINES 줄).
+    """
+
+    KEEP_LINES = 3
+
+    def __init__(self) -> None:
+        self._head: str | None = None
+        self._kept = 0
+
+    def feed(self, text: str) -> list[str]:
+        out: list[str] = []
+        if self._head is not None:
+            if KMSG_MID_RE.match(text) and self._kept < self.KEEP_LINES:
+                self._kept += 1
+                return [text]
+            head, self._head = self._head, None
+            if text and not SRC_RE.match(text) and not text.startswith("["):
+                text = head + text
+            else:
+                out.append(head)
+        m = KMSG_MID_RE.search(text)
+        if m and m.start() > 0:
+            out.append(text[m.start():])
+            self._head = text[:m.start()]
+            self._kept = 0
+        else:
+            out.append(text)
+        return out
+
+    def flush(self) -> list[str]:
+        head, self._head = self._head, None
+        return [head] if head is not None else []
+
+
 def format_line(wall: float, since_boot: float, text: str) -> str:
     """
     시각 | 경과 | 출처 | 본문
@@ -376,6 +432,7 @@ class DaemonLogSource(LogSource):
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._write_lock = threading.Lock()
+        self._splicer = KmsgSplicer()
 
     @property
     def artifact(self) -> Path | None:
@@ -416,10 +473,23 @@ class DaemonLogSource(LogSource):
 
     def _resolve_latest(self, dir_: Path) -> Path | None:
         marker = dir_ / "latest.txt"
-        if marker.exists():
-            p = dir_ / marker.read_text(encoding="utf-8").strip()
-            if p.exists():
-                return p
+        try:
+            if marker.exists():
+                p = dir_ / marker.read_text(encoding="utf-8").strip()
+                if p.exists():
+                    return p
+        except OSError:
+            pass
+        # 2026-12-09: latest.txt 가 없으면 폴더에서 가장 최근에 바뀐 *.log 를
+        # 쓴다. 상시 프로그램의 보관기간 정리(prune_old_logs)가 14일 지난
+        # 날짜 폴더를 지울 때, 쓰고 있는 로그 파일만 남고 latest.txt 가
+        # 지워져서 3대가 밤새 "셸 응답 없음" 으로 끝났다.
+        try:
+            logs = list(dir_.glob("*.log"))
+            if logs:
+                return max(logs, key=lambda q: q.stat().st_mtime)
+        except OSError:
+            pass
         return None
 
     def _current_log_path(self) -> Path | None:
@@ -475,6 +545,10 @@ class DaemonLogSource(LogSource):
                     for raw in f:
                         self._emit(raw.rstrip("\n"))
                     self._pos = f.tell()
+                # 보류 중인 head 는 이번에 읽은 묶음 안에서만 잇는다. 뒷부분이
+                # 다음 폴링으로 넘어가면 잇지 않고 그대로 내보낸다(기존 동작).
+                for text in self._splicer.flush():
+                    self._route(LogLine(time.monotonic(), text, text))
             time.sleep(self.poll_interval)
 
     def _emit(self, rec: str) -> None:
@@ -489,7 +563,10 @@ class DaemonLogSource(LogSource):
             return
         _hh, _mm, _ss, _ms, _elapsed, src, body = m.groups()
         text = body if src == "---" else f"{src}: {body}"
-        line = LogLine(time.monotonic(), text, rec)
+        for piece in self._splicer.feed(text):
+            self._route(LogLine(time.monotonic(), piece, rec))
+
+    def _route(self, line: LogLine) -> None:
         if self._divert.is_set():
             self._cmd_q.put(line)
             self.divert_log.append(line)
@@ -573,6 +650,7 @@ class FileLogSource(LogSource):
         prev = None
         self._day = 0
         out: list[LogLine] = []
+        splicer = KmsgSplicer()
         # newline="\n" 로 고정한다. 기본(universal newlines) 모드는 장비가
         # 프롬프트를 다시 그리려고 보내는 \r 단독도 줄바꿈으로 쳐서, 그 \r
         # 에서 줄이 쪼개지며 뒷부분(login:/Password:/셸 프롬프트/마커 에코
@@ -607,7 +685,10 @@ class FileLogSource(LogSource):
                         text = raw
                 if t0 is None:
                     t0 = t
-                out.append(LogLine(t - t0, text, raw))
+                for piece in splicer.feed(text):
+                    out.append(LogLine(t - t0, piece, raw))
+        for piece in splicer.flush():
+            out.append(LogLine((prev or 0.0) - (t0 or 0.0), piece, piece))
         self._lines = out
         self._i = 0
 

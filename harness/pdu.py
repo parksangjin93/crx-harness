@@ -24,10 +24,7 @@ from __future__ import annotations
 
 import itertools
 import json
-try:
-    import msvcrt
-except ModuleNotFoundError:
-    msvcrt = None  # 오프라인 로그 재생에서는 PDU 잠금을 사용하지 않는다.
+import msvcrt
 import tempfile
 import threading
 import time
@@ -36,7 +33,9 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 
-DEFAULT_URL = "http://127.0.0.1:8765/mcp/PDU"
+# 2026-11-23: PDU 제어가 CoTerm 본체(CoTerm.ini [MCP] PORT=8767)로 옮겨짐.
+# 하네스 실행은 duts.yaml 의 pdu.url 을 쓴다. 이 값은 CLI 기본값이다.
+DEFAULT_URL = "http://127.0.0.1:8767/mcp/PDU"
 
 # 하네스가 건드려도 되는 채널. CH1~4 는 XVD302 에이징용이라 제외한다.
 DEFAULT_ALLOWED_CHANNELS = frozenset({5, 6, 7, 8})
@@ -78,8 +77,6 @@ class _SerialGate:
     """
 
     def __init__(self, min_gap_s: float = 0.15) -> None:
-        if msvcrt is None:
-            raise PduError("PDU의 프로세스 간 잠금은 Windows에서만 지원합니다.")
         self._lock = threading.Lock()
         self._min_gap = min_gap_s
         self._last = 0.0

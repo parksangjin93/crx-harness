@@ -1,13 +1,26 @@
-﻿artifacts/
-__pycache__/
-*.pyc
-result.xml
+﻿# 비밀번호 (절대 올리지 않는다)
 config/secrets.yaml
+
+# 실행 결과·로그
+artifacts/
+result.xml
 *.log
 *.db
+
+# 캐시·도구
+__pycache__/
+*.pyc
 .pytest_cache/
 .claude/
-*.bak_*
+
+# 백업 (CHANGELOG 에 위치만 적는다)
 automation/backups/
-*.xlsx
+*.bak_*
 *.zip
+
+# 분석용 엑셀 (시트 원본 spec_v2.xlsx 만 올린다)
+*.xlsx
+!spec_v2.xlsx
+
+# FW 소스 사본·기본 설정 파일이 들어 있는 조사 자료 (회사 소스라 올리지 않는다)
+automation/setting_survey_20261123/

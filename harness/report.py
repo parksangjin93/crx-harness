@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from pathlib import Path
 
 TS = re.compile(r"^(\d{2}):(\d{2}):(\d{2})\.(\d{3})\s*\|\s*([\d.-]+)\s*\|")
@@ -39,6 +40,85 @@ def _wall(line: str) -> float | None:
     if o:
         return int(o.group(1)) * 3600 + int(o.group(2)) * 60 + float(o.group(3))
     return None
+
+
+WATCHDOG_MARK = "(LogWriter) WATCHDOG"
+
+
+# 종료 시 dteg_tp283x_power_off 직후 커널이 반복 출력하는 줄 (TRX-89).
+# TC146 은 자기 ACC 사이클 1회만 보므로, 다른 TC 의 사이클에서 난 것은 여기서 센다.
+# 0x45 는 같은 증상의 다른 주소 (TRX-122, TRX-89 수정 버전에서 다시 올라온 건).
+I2C_0X44_MARK = "iaddr:0x44 write failed"
+I2C_0X45_MARK = "iaddr:0x45 write failed"
+
+
+def _watchdog_resets(run_dir: Path, events: list[dict]) -> list[tuple[str, str]]:
+    """실행 폴더의 uart*.log 에서 워치독 리셋 부팅을 찾는다."""
+    return _mark_hits(run_dir, events, WATCHDOG_MARK)
+
+
+# 실행 전체에서 세는 크래시 표시. (요약에 쓸 이름, 찾을 문구, 덧붙일 내용을 뽑는 정규식)
+# 회귀 TC(TC223 SEGV, TC224 Kernel panic)는 자기 ACC 사이클 1회만 봐서
+# 100회에 한두 번 나는 증상은 거의 못 잡는다 (2026-11-26 야간: 패닉 2건·SEGV 1건 모두
+# 다른 TC 도중에 났고 그 TC 들은 통과). 그래서 판정과 별개로 여기서 센다.
+CRASH_MARKS = [
+    ("Kernel panic", "Kernel panic", r"Kernel panic - not syncing: (.{0,50})"),
+    ("SEGV", "SEGV: pid is", r"name is (\S+)"),
+    ("USB 호스트 죽음(HC died)", "HC died", None),
+]
+
+
+def _mark_hits(run_dir: Path, events: list[dict], mark: str,
+               merge_s: float = 0, detail: str | None = None) -> list[tuple]:
+    """
+    실행 폴더의 uart*.log 에서 mark 가 든 줄을 찾아 (시각 HH:MM:SS, 그때 돌던 TC) 로 돌려준다.
+    TC 는 이벤트의 tc_start~tc_done 구간으로 찾는다. 못 찾으면 "TC 사이".
+    merge_s 가 있으면 앞 줄과 그 초 이내로 붙어 나온 줄은 한 건으로 친다
+    (한 번 종료에 수십 줄 나오는 메시지용).
+    detail 정규식을 주면 그 줄에서 뽑은 내용을 세 번째 값으로 붙인다.
+    """
+    import datetime as dt
+    hms = lambda ts: dt.datetime.fromtimestamp(ts).strftime("%H:%M:%S")
+    spans, start = [], {}
+    for e in events:
+        if e.get("kind") == "tc_start":
+            start[e.get("tc_id")] = e["ts"]
+        elif e.get("kind") == "tc_done" and e.get("tc_id") in start:
+            spans.append((hms(start[e["tc_id"]]), hms(e["ts"]), e["tc_id"]))
+    def secs(hhmmss: str) -> int | None:
+        try:
+            h, m, s = hhmmss.split(":")
+            return int(h) * 3600 + int(m) * 60 + int(s)
+        except ValueError:
+            return None
+
+    def in_span(a: str, b: str, at: str) -> bool:
+        # 자정을 넘긴 TC 는 시작 시각이 끝 시각보다 크다.
+        return a <= at <= b if a <= b else (at >= a or at <= b)
+
+    out = []
+    last = None
+    for p in sorted(Path(run_dir).glob("uart*.log")):
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            if mark in line:
+                at = line[:8]
+                now = secs(at)
+                if merge_s and now is not None and last is not None \
+                        and 0 <= (now - last) % 86400 <= merge_s:
+                    last = now
+                    continue
+                last = now
+                tc = next((t for a, b, t in spans if in_span(a, b, at)), "TC 사이")
+                if detail is None:
+                    out.append((at, tc))
+                else:
+                    m = re.search(detail, line)
+                    out.append((at, tc, m.group(1).strip() if m else ""))
+    return out
 
 
 def write_summary(run_dir: Path, dut: str, product: str) -> Path:
@@ -105,6 +185,20 @@ def write_summary(run_dir: Path, dut: str, product: str) -> Path:
             lines.append(f"  {tc:<9} {reason}{tag}")
     else:
         lines.append("실패 없음")
+
+    # TC 는 통과했지만 끝난 뒤 검사(금지 패턴 등)에서 걸린 것.
+    # pytest 가 error 로 세어 rc=1 이 되는 원인이라 여기에 따로 보여준다.
+    td = [e for e in events if e.get("kind") == "teardown_error"]
+    if td:
+        lines[1] += f" / TC 끝난 뒤 오류 {len(td)}건"
+        lines.append("")
+        lines.append(f"TC 끝난 뒤 오류 {len(td)}건 (TC 판정과 별개. 금지 패턴 검출 등)")
+        for e in td:
+            r = e.get("reason", "")
+            lines.append(f"  {e.get('tc_id', '?'):<9} {_short_reason(r)}")
+            for ln in r.splitlines():
+                if ln.strip().startswith("[") and "] " in ln:
+                    lines.append(f"            {ln.strip()[:150]}")
     if watch:
         lines.append("")
         lines.append("회귀 감시 중 (예상된 실패 - 원인 해결 전까지 정상 상태)")
@@ -113,6 +207,57 @@ def write_summary(run_dir: Path, dut: str, product: str) -> Path:
             reason = _short_reason(f.get("reason", ""))
             tag = "  -> failures/%s.log" % tc if tc in cut else ""
             lines.append(f"  {tc:<9} {reason}{tag}")
+
+    # 종료 멈춤: ACC OFF 후 SHUTDOWN 로그 없이 강제 차단된 사이클.
+    # TC 를 실패시키지 않고 넘어가므로(TAG=shutdown_strict 제외) 여기서 횟수를 보여준다.
+    cycles = [e for e in events if e.get("kind") == "acc_cycle"]
+    if cycles:
+        hangs = [e for e in cycles if e.get("hang")]
+        lines.append("")
+        lines.append(f"종료 멈춤 {len(hangs)}회 / ACC 사이클 {len(cycles)}회")
+        if hangs:
+            ids = list(dict.fromkeys(e.get("tc_id", "?") for e in hangs))
+            lines.append("  " + " ".join(ids))
+
+    # 워치독 리셋: 부팅 로그의 '(LogWriter) WATCHDOG'. 어느 TC 도중이든 실행 전체에서 센다.
+    # TC 판정과 무관하게 지나갈 수 있어서(2026-11-25 crx3212 TC011) 여기서 따로 보여준다.
+    wd = _watchdog_resets(run_dir, events)
+    lines.append("")
+    lines.append(f"워치독 리셋 {len(wd)}회")
+    for at, tc in wd:
+        lines.append(f"  {at} {tc}")
+
+    # 크래시 표시: 어느 TC 도중이든 실행 전체에서 센다. 판정에는 영향 없음.
+    lines.append("")
+    for name, mark, detail in CRASH_MARKS:
+        hits = _mark_hits(run_dir, events, mark, merge_s=10, detail=detail or r"()")
+        lines.append(f"{name} {len(hits)}회")
+        for at, tc, extra in hits:
+            lines.append(f"  {at} {tc} {extra}".rstrip())
+
+    # 앱 비정상 종료: "dvr_app is terminated... return code(N)" 에서 N 이 0 이 아닌 것.
+    # 정상 종료는 0. 134 = abort, 139 = SEGV, 141 = SIGPIPE (128 + 신호 번호).
+    # 종료 중에 죽으면 SHUTDOWN 로그가 안 나와 "종료 멈춤" 으로만 세어지므로 따로 보여준다
+    # (2026-11-27~29 실측: trx3208 134·141, crx3212 255).
+    ends = _mark_hits(run_dir, events, "is terminated... return code(",
+                      detail=r"return code\((-?\d+)\)")
+    bad = [(at, tc, code) for at, tc, code in ends if code not in ("0", "")]
+    lines.append(f"앱 비정상 종료(종료 코드 0 아님) {len(bad)}회 / 앱 종료 {len(ends)}회")
+    for at, tc, code in bad:
+        lines.append(f"  {at} {tc} return code({code})")
+
+    # 종료 중 i2c 쓰기 실패 (0x44 = TRX-89, 0x45 = TRX-122).
+    # 한 번 종료에 수십 줄이라 10초 안은 한 건.
+    i44 = _mark_hits(run_dir, events, I2C_0X44_MARK, merge_s=10)
+    i45 = _mark_hits(run_dir, events, I2C_0X45_MARK, merge_s=10)
+    lines.append("")
+    lines.append(f"종료 중 i2c 쓰기 실패 0x44 {len(i44)}회, 0x45 {len(i45)}회"
+                 f" / ACC 사이클 {len(cycles)}회")
+    # 시각순. 자정을 넘긴 실행은 시작 시각보다 이른 시각이 다음 날이다.
+    first = time.strftime("%H:%M:%S", time.localtime(started)) if started else "00:00:00"
+    both = [(a, t, "0x44") for a, t in i44] + [(a, t, "0x45") for a, t in i45]
+    for at, tc, addr in sorted(both, key=lambda x: (x[0] < first, x[0])):
+        lines.append(f"  {at} {tc} {addr}")
 
     out = run_dir / "summary.txt"
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -164,7 +309,9 @@ def write_detail_report(run_dir: Path, dut: str, product: str,
                             "duration_s": None, "steps": [], "absent_hits": []}
             order.append(tid)
         info = tc_info[tid]
-        if k == "tc_start":
+        if k == "acc_cycle" and e.get("hang"):
+            info["hangs"] = info.get("hangs", 0) + 1
+        elif k == "tc_start":
             info["name"] = e.get("name", "") or info["name"]
             info["tags"] = e.get("tags") or info["tags"]
         elif k == "tc_steps":
@@ -203,6 +350,9 @@ def write_detail_report(run_dir: Path, dut: str, product: str,
             lines.append(f"- 이름: {info['name']}")
         if info.get("duration_s") is not None:
             lines.append(f"- 소요: {info['duration_s']}s")
+        if info.get("hangs"):
+            lines.append(f"- 종료 멈춤 {info['hangs']}회: ACC OFF 후 SHUTDOWN 로그 없이 "
+                         "강제 차단됨 (본 검사는 그대로 진행)")
         steps = info.get("steps") or []
         if steps:
             lines.append("")

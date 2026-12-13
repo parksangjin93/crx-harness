@@ -291,6 +291,33 @@ def dut(request, dut_config):
     d.no_stimulus = request.config.getoption("--no-stimulus")
     if d.no_stimulus:
         print("[관찰 모드] 자극을 주지 않습니다. 부팅 관련 TC 는 실패합니다.")
+    else:
+        # 2026-12-09: 지난 실행이 ACC 를 끈 직후 중단되면(12/8 16:59 trx3208)
+        # 릴레이가 꺼진 채로 남는다. 그러면 아래 로그인이 매번 180초 뒤
+        # "셸 응답 없음" 으로 끝난다. 자기 채널이 꺼져 있으면 켜고 부팅을 기다린다.
+        if dut_config.pdu_channel:
+            try:
+                ch_state = relay.client.channels().get(int(dut_config.pdu_channel))
+            except PduError as e:
+                ch_state = None
+                print(f"[{dut_config.name}] 경고: PDU 상태 읽기 실패 - {e}")
+            if ch_state is not None and not ch_state["on"]:
+                print(f"[{dut_config.name}] PDU CH{dut_config.pdu_channel} 이 꺼져 있음 "
+                      f"-> 켜고 부팅 대기")
+                try:
+                    relay.set(dut_config.pdu_channel, True)
+                    d.wait_log(d.cfg.boot_done_pattern, d.cfg.boot_timeout_s)
+                except Exception as e:                       # noqa: BLE001
+                    src.stop()
+                    pytest.fail(f"꺼져 있던 ACC 를 켰으나 부팅 확인 실패\n  {e}",
+                                pytrace=False)
+        # 지난 실행이 SETTING 원복을 못 끝냈으면(중단·전원 문제 등) 바뀐 설정
+        # 그대로 판정하게 된다. 먼저 되돌린다. 못 되돌리면 이번 실행을 접는다.
+        try:
+            d.recover_leftover_settings()
+        except Exception as e:                               # noqa: BLE001
+            src.stop()
+            pytest.fail(f"남은 설정 백업 원복 실패 - 수동 확인 필요\n  {e}", pytrace=False)
     try:
         yield d
     finally:
@@ -333,6 +360,18 @@ def pytest_runtest_makereport(item, call):
         item.session._infra_streak = getattr(item.session, "_infra_streak", 0) + 1
     elif rep.when == "call" and rep.passed:
         item.session._infra_streak = 0
+
+    # TC 본문은 통과했는데 끝난 뒤 검사(금지 패턴 등)에서 걸린 것.
+    # tc_done 은 이미 passed 로 나갔으므로 따로 남긴다. 이게 없으면 pytest 는
+    # error 로 끝나는데(rc=1) summary 에는 "실패 없음" 으로만 나온다.
+    if rep.when == "teardown" and rep.failed:
+        ev_t = getattr(item.config, "_ev", None)             # noqa: SLF001
+        if ev_t is not None:
+            case_t = item.callspec.params.get("case") if hasattr(item, "callspec") else None
+            ev_t.emit("teardown_error",
+                      tc_id=getattr(case_t, "tc_id", item.name),
+                      reason=str(rep.longrepr)[-2500:])
+        return
 
     if rep.when != "call":
         return

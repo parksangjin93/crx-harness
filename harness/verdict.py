@@ -62,14 +62,113 @@ def _matcher(step: Step):
     return lambda s: step.value in s
 
 
+# TAG=fresh_boot : 자극(재부팅) 뒤 "새 부팅"의 로그만 판정한다.
+#
+# action_buf 에는 자극 구간에 지나간 줄이 전부 들어 있다. ACC 를 꺼도 장비는
+# 10초 넘게 더 돌기 때문에, 앞 TC 가 앱이 올라오는 도중에 끝났으면 직전 부팅이
+# 늦게 찍은 줄(BSD Init 등)이 이 TC 의 버퍼 앞쪽에 섞인다. _await_one /
+# _await_many 는 버퍼를 시각 구분 없이 훑으므로 그 줄로 스텝이 통과돼 버린다
+# (2026-12-06~07 실측: TC229 가 직전 부팅의 BSD Init 을 잡고, 거기서부터 센
+# 180초가 새 부팅의 첫 통계보다 먼저 끝나 실패. 6건 중 4건).
+#
+# 이 태그가 있으면 버퍼에서 마지막 부팅 시작 줄 앞을 버린다. 종료 로그를 보는
+# TC(ACC Remove, SHUTDOWN 등)에는 붙이면 안 된다 - 그 줄이 같이 버려진다.
+#
+# 부팅 줄과 종료 줄을 한 TC 에서 같이 보는 경우(TC007: MICOM_INFO + MICOM_ACC_CHANGE)는
+# TAG=fresh_boot:1 처럼 스텝 번호를 붙인다(여러 개면 fresh_boot:1+3). 그러면 버퍼는
+# 그대로 두고, 적힌 스텝만 마지막 부팅 시작 줄 앞을 건너뛰고 찾는다.
+FRESH_BOOT_TAG = "fresh_boot"
+_BOOT_START_RX = re.compile(r"Loader Start")
+
+
+def _fresh_boot_steps(tags) -> set:
+    """TAG 의 fresh_boot:1+3 에서 스텝 번호 집합을 꺼낸다. 없으면 빈 집합."""
+    out = set()
+    for t in tags:
+        if t.startswith(FRESH_BOOT_TAG + ":"):
+            for n in t.split(":", 1)[1].split("+"):
+                out.add(int(n))          # 숫자가 아니면 여기서 바로 드러난다
+    return out
+
+
+def _last_boot_index(dut) -> int:
+    """action_buf 에서 마지막 'Loader Start' 줄의 위치. 없으면 0(건너뛸 줄 없음)."""
+    buf = getattr(dut, "action_buf", None) or []
+    for i in range(len(buf) - 1, -1, -1):
+        if _BOOT_START_RX.search(buf[i].text):
+            return i
+    return 0
+
+
+def _drop_before_last_boot(dut) -> list:
+    """action_buf 에서 마지막 'Loader Start' 앞 줄을 떼어내 돌려준다.
+    버퍼에 부팅 시작 줄이 없으면(재부팅이 없는 자극 등) 아무것도 안 건드린다.
+    떼어낸 줄은 CHECK 대상에서만 빠진다. ABSENT 는 호출한 쪽이 이 줄들도 훑는다."""
+    buf = getattr(dut, "action_buf", None)
+    if not buf:
+        return []
+    for i in range(len(buf) - 1, -1, -1):
+        if _BOOT_START_RX.search(buf[i].text):
+            if i:
+                dut.action_buf = buf[i:]
+            return buf[:i]
+    return []
+
+
 def run_tc(dut: Dut, tc: TestCase, default_timeout: float = 60.0,
            ev=None) -> TcResult:
+    """
+    SETTING 이 있으면 적용(재부팅 포함) -> 본 판정 -> 원복(재부팅 포함).
+    원복은 판정 결과·예외와 무관하게 항상 한다.
+    """
+    ev = ev or NullWriter()
+    settings = tc.settings
+    can_apply = (settings and hasattr(dut, "apply_settings")
+                 and not getattr(dut, "no_stimulus", False))
+    if settings and not can_apply:
+        # 오프라인 재생·관찰 모드는 장비를 건드리지 않는다.
+        ev.emit("setting", tc_id=tc.tc_id, phase="skipped",
+                items=[f"{'['+s+']' if s else ''}{k}={v}" for s, k, v in settings])
+    if not can_apply:
+        return _run_tc_body(dut, tc, default_timeout, ev)
+
+    ev.emit("setting", tc_id=tc.tc_id, phase="apply_start",
+            items=[f"{'['+s+']' if s else ''}{k}={v}" for s, k, v in settings])
+    changed = dut.apply_settings(settings, optional=tc.optional_settings,
+                                 addable=tc.addable_settings)   # 실패 시 원복 후 예외
+    skipped = getattr(dut, "setting_skipped", [])
+    if skipped:
+        # "?" 가 붙은 SETTING 인데 이 장비 setting.ini 에 키가 없다.
+        ev.emit("setting", tc_id=tc.tc_id, phase="key_missing_skipped", keys=list(skipped))
+    if not changed:
+        # 이미 같은 값. 바꾼 게 없으니 원복·재부팅도 없다.
+        ev.emit("setting", tc_id=tc.tc_id, phase="unchanged")
+        return _run_tc_body(dut, tc, default_timeout, ev)
+    ev.emit("setting", tc_id=tc.tc_id, phase="applied", changed=changed)
+    try:
+        result = _run_tc_body(dut, tc, default_timeout, ev)
+    except BaseException:
+        try:
+            dut.restore_settings()
+            ev.emit("setting", tc_id=tc.tc_id, phase="restored")
+        except Exception as e:                       # noqa: BLE001
+            # 원래 예외를 가리지 않는다. 백업이 남아 다음 세션에 복구된다.
+            ev.emit("setting", tc_id=tc.tc_id, phase="restore_failed", reason=str(e))
+        raise
+    dut.restore_settings()                           # 실패하면 InfraError
+    ev.emit("setting", tc_id=tc.tc_id, phase="restored")
+    return result
+
+
+def _run_tc_body(dut: Dut, tc: TestCase, default_timeout: float, ev) -> TcResult:
     """
     자극을 실행하고, 스텝 순서대로 로그를 판정한다.
     ABSENT 는 TC 실행 구간 전체를 훑어 사후 검사한다.
     """
-    ev = ev or NullWriter()
     result = TcResult(tc=tc)
+    dropped = []      # fresh_boot 로 CHECK 대상에서 뺀 줄 (ABSENT 는 그대로 본다)
+    fresh_steps = _fresh_boot_steps(tc.tags)   # fresh_boot:N 으로 지정한 스텝 번호
+    skip_i = 0        # 그 스텝들이 버퍼에서 건너뛸 줄 수 (마지막 부팅 시작 줄 앞)
 
     if getattr(dut, "no_stimulus", False):
         # 관찰 모드. 자극을 주지 않고 지금 흐르는 로그만 판정한다.
@@ -83,6 +182,10 @@ def run_tc(dut: Dut, tc: TestCase, default_timeout: float = 60.0,
         # 소비한 줄(SOFT_CYCLE 의 SHUTDOWN 등)을 CHECK 가 다시 볼 수 있어야 한다.
         dut.action_buf = []
         dut._recording = True                                # noqa: SLF001
+        # 종료 멈춤은 TAG=shutdown_strict 인 TC 에서만 자극 실패로 본다.
+        # 나머지 TC 는 멈춤을 기록만 하고 본 검사를 진행한다 (dut.acc_cycle 참고).
+        dut.shutdown_strict = "shutdown_strict" in tc.tags
+        dut.cycle_notes = []
         try:
             for act in tc.actions:
                 ev.emit("action", tc_id=tc.tc_id, action=act.value, phase="start")
@@ -90,6 +193,21 @@ def run_tc(dut: Dut, tc: TestCase, default_timeout: float = 60.0,
                 ev.emit("action", tc_id=tc.tc_id, action=act.value, phase="done")
         finally:
             dut._recording = False                           # noqa: SLF001
+            dut.shutdown_strict = False
+            for n in dut.cycle_notes:
+                ev.emit("acc_cycle", tc_id=tc.tc_id, hang=n["hang"], ok=n["ok"])
+            dut.cycle_notes = []
+        if FRESH_BOOT_TAG in tc.tags:
+            dropped = _drop_before_last_boot(dut)
+            if dropped:
+                ev.emit("buf_trim", tc_id=tc.tc_id, dropped=len(dropped),
+                        kept=len(dut.action_buf))
+        elif fresh_steps:
+            skip_i = _last_boot_index(dut)
+            if skip_i:
+                ev.emit("buf_trim", tc_id=tc.tc_id, dropped=skip_i,
+                        kept=len(dut.action_buf) - skip_i,
+                        steps=sorted(fresh_steps))
         if not tc.actions:
             # 이 TC 는 자체 ACTION 이 없다 - dut.last_action_t 를 그대로 두면
             # 직전 TC 가 액션을 끝낸 시각(심지어 그 TC 의 타임아웃 예산까지
@@ -103,8 +221,12 @@ def run_tc(dut: Dut, tc: TestCase, default_timeout: float = 60.0,
     checks = tc.checks
     absents = tc.absents
     absent_m = [(s, _matcher(s)) for s in absents]
+    # fresh_boot 로 뺀 줄(직전 부팅의 끝·종료 구간)도 금지 패턴은 본다.
+    # 안 그러면 태그를 단 TC 의 ABSENT 가 종료 구간을 못 보게 된다.
+    for line in dropped:
+        _scan_absent(line, absent_m, result)
 
-    action_t = dut.last_action_t       # TIMEOUT_FROM=ACTION 의 기준 (고정)
+    action_t = dut.last_action_t      # TIMEOUT_FROM=ACTION 의 기준 (고정)
     prev_t = action_t                  # TIMEOUT_FROM=PREV_STEP 의 기준 (매 스텝 갱신)
     ref_t = action_t
     pending = list(checks)
@@ -132,7 +254,8 @@ def run_tc(dut: Dut, tc: TestCase, default_timeout: float = 60.0,
             if step.type == "SHELL_CHECK":
                 r = _shell_check(dut, step)
             else:
-                r = _await_one(dut, step, base, to, absent_m, result, fail_rx, ev)
+                r = _await_one(dut, step, base, to, absent_m, result, fail_rx, ev,
+                               skip=skip_i if step.no in fresh_steps else 0)
             ev.emit("step_done", tc_id=tc.tc_id, step=step.no,
                     passed=r.passed, at=r.at, reason=r.reason)
             if r.passed and step.capture:
@@ -158,7 +281,8 @@ def run_tc(dut: Dut, tc: TestCase, default_timeout: float = 60.0,
             (s.timeout if s.timeout is not None else default_timeout)
             for s in pending
         ) if pending else default_timeout
-        found = _await_many(dut, pending, ref_t, window, absent_m, result, ev)
+        found = _await_many(dut, pending, ref_t, window, absent_m, result, ev,
+                            skip={s.value: skip_i for s in pending if s.no in fresh_steps})
         result.results.extend(found)
 
     return result
@@ -221,7 +345,8 @@ def _shell_check(dut, step, retries: int = 3, retry_gap_s: float = 2.0) -> StepR
                              f"마지막 출력: {last_out[:200]!r}")
 
 
-def _await_one(dut, step, base_t, timeout, absent_m, result, fail_rx, ev=None) -> StepResult:
+def _await_one(dut, step, base_t, timeout, absent_m, result, fail_rx, ev=None,
+               skip: int = 0) -> StepResult:
     ok = _matcher(step)
     fail_pat = fail_rx.get(step.value)
     deadline = base_t + timeout
@@ -233,8 +358,11 @@ def _await_one(dut, step, base_t, timeout, absent_m, result, fail_rx, ev=None) -
     # 자극 중에 지나간 줄부터 확인한다. 없으면 새 줄을 기다린다.
     # 버퍼에는 이 TC 의 자극 구간 로그만 들어 있으므로 시각으로 거르지 않는다.
     # SOFT_CYCLE 의 SHUTDOWN 은 자극 완료 시각보다 46초 앞서 나온다.
-    for line in list(getattr(dut, "action_buf", [])):
+    # skip > 0 (fresh_boot:N 스텝)이면 앞 skip 줄은 ABSENT 만 보고 매칭은 건너뛴다.
+    for i, line in enumerate(list(getattr(dut, "action_buf", []))):
         _scan_absent(line, absent_m, result)
+        if i < skip:
+            continue
         if fail_pat and fail_pat.search(line.text):
             return StepResult(step, False, at=line.t, line=line.text,
                               reason=f"FAIL 문구 검출: {step.fail!r}")
@@ -269,7 +397,8 @@ def _await_one(dut, step, base_t, timeout, absent_m, result, fail_rx, ev=None) -
         if line.t > deadline:
             return StepResult(step, False, reason=f"{label} 내 미검출")
 
-def _await_many(dut, steps, base_t, window, absent_m, result, ev=None) -> list[StepResult]:
+def _await_many(dut, steps, base_t, window, absent_m, result, ev=None,
+                skip: dict | None = None) -> list[StepResult]:
     from .events import NullWriter
     ev = ev or NullWriter()
     remaining = {s.value: (s, _matcher(s)) for s in steps}
@@ -279,9 +408,13 @@ def _await_many(dut, steps, base_t, window, absent_m, result, ev=None) -> list[S
     # 자극 중에 지나간 줄부터 확인한다. _await_one 과 같은 이유다.
     # 이게 없으면 자극이 소비한 줄을 쓰는 TC 는 영영 통과하지 못한다.
     # (RECORD OFF 는 SHUTDOWN 직전, MICOM_INFO 는 BOOT 직후에 나온다)
-    for line in list(getattr(dut, "action_buf", [])):
+    # skip = {스텝 VALUE: 건너뛸 줄 수}. fresh_boot:N 스텝은 직전 부팅 줄을 안 본다.
+    skip = skip or {}
+    for i, line in enumerate(list(getattr(dut, "action_buf", []))):
         _scan_absent(line, absent_m, result)
         for key, (step, ok) in list(remaining.items()):
+            if i < skip.get(key, 0):
+                continue
             if ok(line.text):
                 hits[key] = StepResult(step, True, at=line.t, line=line.text)
                 del remaining[key]

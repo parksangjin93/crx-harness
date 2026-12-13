@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pytest
 
-from harness.dut import DutTimeout, InfraError
+from harness.dut import DutTimeout, InfraError, SettingError
 from harness.verdict import run_tc
 
 
@@ -30,6 +30,8 @@ def test_case(dut, case, dut_config, forbidden, record_property, ev):
         raise
     except DutTimeout as e:
         pytest.fail(f"{case.tc_id} 자극 실패: {e}", pytrace=False)
+    except SettingError as e:
+        pytest.fail(f"{case.tc_id} 설정 적용 실패 (원복함): {e}", pytrace=False)
 
     if result.results and result.results[0].at is not None:
         record_property("first_hit_s", round(result.results[0].at, 3))

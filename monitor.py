@@ -60,7 +60,33 @@ def api_duts():
     return JSONResponse({"duts": _duts()})
 
 
+# 화면은 0.5초마다 장비 4대의 이벤트를, 0.4초마다 로그를 묻는다. 그때마다
+# duts.yaml 을 다시 읽고 실행 폴더 수백 개를 훑으면 이 프로세스 하나가 CPU 코어를
+# 1~2개 다 쓴다 (2026-11-30 실측: 실행 폴더 215개, 모니터 2개가 4코어 PC 를 100% 로
+# 만들어 화면이 안 뜸). 결과를 잠깐 기억해 둔다.
+import time as _time
+
+_CACHE: dict = {}
+_CACHE_LOCK = threading.Lock()
+
+
+def _cached(key, ttl: float, fn):
+    now = _time.monotonic()
+    with _CACHE_LOCK:
+        hit = _CACHE.get(key)
+        if hit and now - hit[0] < ttl:
+            return hit[1]
+    val = fn()
+    with _CACHE_LOCK:
+        _CACHE[key] = (now, val)
+    return val
+
+
 def _base_dir(dut: str) -> Path:
+    return _cached(("base", dut), 30.0, lambda: _base_dir_raw(dut))
+
+
+def _base_dir_raw(dut: str) -> Path:
     """duts.yaml 의 log_dir 을 먼저 보고, 없으면 artifacts 밑."""
     cfg = ROOT / "config" / "duts.yaml"
     if cfg.exists():
@@ -90,6 +116,11 @@ def _latest_file_mtime(p: Path) -> float:
 
 
 def _run_dir(dut: str) -> Path:
+    # 새 실행이 시작돼도 최대 3초 뒤에는 그 폴더로 넘어간다.
+    return _cached(("run", dut), 3.0, lambda: _run_dir_raw(dut))
+
+
+def _run_dir_raw(dut: str) -> Path:
     """
     가장 최근 실행 폴더. 산출물은 실행마다 시각 이름의 폴더로 들어간다.
     폴더가 없으면 base 를 그대로 돌려준다 (예전 구조 호환).
@@ -155,7 +186,7 @@ PAGE = r"""<!doctype html><html lang="ko"><meta charset="utf-8">
 <title>CRX Test Monitor</title>
 <style>
 :root{--bg:#14151a;--fg:#e6e6e6;--dim:#8b8f98;--line:#2a2c35;--card:#1b1d24;
-      --ok:#4ea672;--ng:#d05a52;--warn:#c8912f;--acc:#5b8dd6}
+      --ok:#4ea672;--ng:#d05a52;--warn:#c8912f;--acc:#5b8dd6;--sk:#8b8f98;--inf:#b07fd0}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);
      font:14px/1.6 "Malgun Gothic",system-ui,sans-serif}
@@ -167,21 +198,9 @@ button.tab{background:none;border:none;color:var(--dim);padding:7px 14px;
 button.tab.on{background:var(--card);color:var(--fg)}
 #dot{margin-left:auto;font-size:12px;color:var(--dim)}
 main{padding:16px}
-.grid{display:grid;grid-template-columns:340px 1fr;gap:14px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px}
 .card h2{font-size:13px;font-weight:500;color:var(--dim);margin:0 0 10px}
-#now{font-size:19px;font-weight:500}
-#waitline{color:var(--warn);font-variant-numeric:tabular-nums;margin-top:6px}
-#waitline b{font-size:22px}
-.meta{color:var(--dim);font-size:12px;margin-top:4px;word-break:break-all}
-#steps{list-style:none;padding:0;margin:10px 0 0;font-size:13px}
-#steps li{padding:3px 0;border-bottom:1px solid var(--line);display:flex;gap:8px}
-#steps li:last-child{border:none}
-.badge{width:44px;flex:none;font-size:11px;text-align:center;border-radius:4px;
-       padding:1px 0;align-self:center}
-.b-ok{background:#1e3a2b;color:var(--ok)}.b-ng{background:#3a2020;color:var(--ng)}
-.b-wait{background:#3a3018;color:var(--warn)}
-#log{height:340px;overflow:auto;background:#0e0f13;
+#log{height:max(560px,65vh);min-height:200px;resize:vertical;overflow:auto;background:#0e0f13;
      border:1px solid var(--line);border-radius:8px;padding:10px;
      font:12px/1.5 Consolas,monospace;white-space:pre-wrap;word-break:break-all}
 .l-err{color:var(--ng)}.l-hit{color:var(--ok)}.l-krn{color:var(--dim)}
@@ -191,9 +210,13 @@ th{text-align:left;color:var(--dim);font-weight:500;padding:5px 8px;
 td{padding:5px 8px;border-bottom:1px solid var(--line)}
 tr:last-child td{border:none}
 .num{text-align:right;font-variant-numeric:tabular-nums}
-.pill{padding:1px 7px;border-radius:9px;font-size:11px}
 .hide{display:none}
-#grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}
+#sum{display:flex;gap:12px;margin-bottom:14px;flex-wrap:wrap}
+.big{background:var(--card);border:1px solid var(--line);border-radius:10px;
+     padding:10px 18px;min-width:120px}
+.big b{font-size:26px;font-weight:500;display:block;line-height:1.2}
+.big span{font-size:12px;color:var(--dim)}
+#grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:12px}
 .dut{background:var(--card);border:1px solid var(--line);border-radius:10px;
      padding:12px;cursor:pointer}
 .dut.sel{border-color:var(--acc)}
@@ -201,15 +224,27 @@ tr:last-child td{border:none}
 .dut.bad{border-left:3px solid var(--ng)}
 .dut.idle{opacity:.62}
 .dut h3{margin:0;font-size:14px;font-weight:500;display:flex;gap:8px;align-items:center}
-.dut .pr{font-size:11px;color:var(--dim);border:1px solid var(--line);
-         border-radius:4px;padding:0 5px}
+.chip{font-size:11px;color:var(--dim);border:1px solid var(--line);
+      border-radius:4px;padding:0 5px;white-space:nowrap}
 .dut .st{margin-left:auto;font-size:11px;color:var(--dim)}
 .tc{font-size:13px;margin-top:8px;min-height:20px}
 .wt{color:var(--warn);font-size:12px;font-variant-numeric:tabular-nums;min-height:18px}
 .vv{color:var(--dim);font-size:11px;word-break:break-all;min-height:16px}
-.tl{margin-top:8px;font-size:11px}
-.row2{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:14px}
+.tl{margin-top:8px;font-size:12px}
 .empty{color:var(--dim);padding:14px 0}
+#mx{max-height:380px;min-height:120px;resize:vertical;overflow:auto}
+#mx th{position:sticky;top:0;z-index:1;background:var(--card)}
+#mx td,#mx th{text-align:center;padding:5px 6px}
+#mx td.n,#mx th.n{text-align:left}
+.cell{display:inline-block;min-width:54px;border-radius:5px;padding:1px 6px;font-size:12px;cursor:pointer}
+.c-p{background:#1e3a2b;color:var(--ok)}.c-f{background:#3a2020;color:var(--ng)}
+.c-s{background:#2a2c35;color:var(--sk)}.c-i{background:#32243d;color:var(--inf)}
+.c-r{background:#3a3018;color:var(--warn)}.c-n{color:var(--line)}
+#detail{white-space:pre-wrap;word-break:break-all;font:12px/1.5 Consolas,monospace;
+        background:#0e0f13;border:1px solid var(--line);border-radius:8px;
+        padding:10px;margin-top:10px;max-height:240px;overflow:auto}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:14px}
+@media(max-width:900px){.cols{grid-template-columns:1fr}}
 </style>
 <header>
   <h1>CRX Test Monitor</h1>
@@ -219,7 +254,13 @@ tr:last-child td{border:none}
 </header>
 <main>
   <div id="p1">
+    <div id="sum"></div>
     <div id="grid"></div>
+    <div class="card" style="margin-top:14px">
+      <h2>TC 결과 (DUT 별) <span style="font-weight:400">— 칸을 누르면 사유가 아래에 나옵니다</span></h2>
+      <div id="mx"></div>
+      <div id="detail" class="hide"></div>
+    </div>
     <div class="card" style="margin-top:14px">
       <h2>UART 로그 &nbsp;<span id="logdut" style="color:var(--acc)"></span></h2>
       <div id="log"></div>
@@ -227,29 +268,22 @@ tr:last-child td{border:none}
   </div>
 
   <div id="p2" class="hide">
-    <div class="card">
-      <h2>FW 버전별 부팅 시간 (초)</h2>
-      <div id="chart"></div>
-    </div>
-    <div class="row2">
-      <div class="card">
-        <h2>실행 이력</h2>
-        <div id="runs"></div>
-      </div>
-      <div class="card">
-        <h2>자꾸 깨지는 TC</h2>
-        <div id="flaky"></div>
-      </div>
+    <div class="card"><h2>FW 버전별 부팅 시간 (초)</h2><div id="chart"></div></div>
+    <div class="cols">
+      <div class="card"><h2>실행 이력</h2><div id="runs"></div></div>
+      <div class="card"><h2>자꾸 깨지는 TC</h2><div id="flaky"></div></div>
     </div>
     <div class="card" style="margin-top:14px">
-      <h2>최근 실행 실패 상세</h2>
-      <div id="fails"></div>
+      <h2>최근 실행 실패 상세</h2><div id="fails"></div>
     </div>
   </div>
 </main>
 <script>
-let duts=[], st={}, sel=null, tick=0;
+let duts=[], st={}, sel=null, order=[], names={}, pickCell=null;
 const esc=s=>String(s??'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const newTally=()=>({passed:0,failed:0,skipped:0,infra:0});
+const newState=()=>({off:0,cur:null,steps:[],wait:null,seen:0,run:null,
+                     res:{},tally:newTally()});
 
 function tab(n){
   t1.classList.toggle('on',n===1); t2.classList.toggle('on',n===2);
@@ -260,12 +294,12 @@ function tab(n){
 async function boot(){
   const d=await (await fetch('/api/duts')).json();
   duts=d.duts;
-  duts.forEach(x=>{ if(!st[x.name]) st[x.name]=
-    {off:0,cur:null,steps:[],wait:null,seen:0,
-     tally:{passed:0,failed:0,skipped:0,infra:0}}; });
+  duts.forEach(x=>{ if(!st[x.name]) st[x.name]=newState(); });
   if(!sel && duts.length) sel=duts[0].name;
-  drawGrid();
+  draw();
 }
+
+function reset(s){ Object.assign(s,{off:0,cur:null,steps:[],wait:null,res:{},tally:newTally()}); }
 
 async function poll(){
   let live=0;
@@ -275,8 +309,7 @@ async function poll(){
       const r=await (await fetch('/api/events?dut='+encodeURIComponent(d.name)+'&offset='+s.off)).json();
       if(r.run && s.run && r.run!==s.run){
         // 새 실행이 시작됐다. 이전 실행의 누계를 이어붙이면 안 된다.
-        s.off=0; s.cur=null; s.steps=[]; s.wait=null;
-        s.tally={passed:0,failed:0,skipped:0,infra:0};
+        reset(s);
         const rr=await (await fetch('/api/events?dut='+encodeURIComponent(d.name)+'&offset=0')).json();
         s.run=rr.run; s.off=rr.offset;
         if(rr.events.length){s.seen=Date.now(); rr.events.forEach(e=>apply(s,e));}
@@ -289,12 +322,18 @@ async function poll(){
   }
   dot.textContent = live? '● '+live+'대 실행 중' : '대기 중';
   dot.style.color = live? 'var(--ok)' : 'var(--dim)';
-  drawGrid();
+  draw();
+}
+
+function noteTc(e){
+  if(e.tc_id && !order.includes(e.tc_id)) order.push(e.tc_id);
+  if(e.tc_id && e.name) names[e.tc_id]=e.name;
 }
 
 function apply(s,e){
-  if(e.kind==='run_start'){s.cur=null;s.steps=[];s.tally={passed:0,failed:0,skipped:0,infra:0};}
-  else if(e.kind==='tc_start'){s.cur=e;s.steps=[];s.wait=null;}
+  if(e.kind==='run_start'){reset(s);}
+  else if(e.kind==='tc_start'){noteTc(e);s.cur=e;s.steps=[];s.wait=null;
+    s.res[e.tc_id]={outcome:'running'};}
   else if(e.kind==='action'){
     s.wait = e.phase==='start' ? {value:'자극 '+e.action,elapsed:0,timeout:null} : null;}
   else if(e.kind==='step_wait'){s.wait={value:e.value,elapsed:0,timeout:e.timeout};
@@ -303,32 +342,81 @@ function apply(s,e){
   else if(e.kind==='step_done'){
     const x=s.steps.find(y=>y.no===e.step); if(x)x.state=e.passed?'ok':'ng';
     s.wait=null;}
-  else if(e.kind==='tc_done'){s.tally[e.outcome]=(s.tally[e.outcome]||0)+1;s.wait=null;}
+  else if(e.kind==='tc_done'){
+    noteTc(e);
+    s.tally[e.outcome]=(s.tally[e.outcome]||0)+1;s.wait=null;
+    s.res[e.tc_id]={outcome:e.outcome,reason:e.reason||'',dur:e.duration_s};
+    if(s.cur && s.cur.tc_id===e.tc_id) s.cur=null;}
+}
+
+function draw(){ drawSum(); drawGrid(); drawMatrix(); }
+
+function drawSum(){
+  const t=newTally(); let n=0;
+  duts.forEach(d=>{const x=st[d.name].tally; for(const k in t) t[k]+=x[k]||0; n+=st[d.name].seen?1:0;});
+  const b=(v,l,c)=>'<div class="big"><b style="color:'+c+'">'+v+'</b><span>'+l+'</span></div>';
+  sum.innerHTML=b(t.passed,'통과','var(--ok)')+b(t.failed,'실패',t.failed?'var(--ng)':'var(--dim)')
+    +b(t.skipped,'스킵','var(--sk)')+b(t.infra,'장비 오류',t.infra?'var(--inf)':'var(--dim)')
+    +b(n+' / '+duts.length,'기록 있는 DUT','var(--fg)');
 }
 
 function drawGrid(){
   grid.innerHTML = duts.map(d=>{
     const s=st[d.name], idle=!s.seen||(Date.now()-s.seen)/1000>8;
-    const cls='dut '+(d.name===sel?'sel ':'')+(idle?'idle':(s.tally.failed?'bad':'run'));
+    const bad=s.tally.failed||s.tally.infra;
+    const cls='dut '+(d.name===sel?'sel ':'')+(idle?(bad?'idle bad':'idle'):(bad?'bad':'run'));
     const bars=s.steps.map(x=>'<span style="display:inline-block;width:14px;height:5px;'
       +'margin-right:2px;border-radius:2px;background:'
       +(x.state==='ok'?'#4ea672':x.state==='ng'?'#d05a52':'#c8912f')+'"></span>').join('');
     const t=s.tally;
+    const grp=d.product?'<span class="chip">'+esc(d.product)+'</span>':'';
     return '<div class="'+cls+'" onclick="pick(\''+d.name+'\')">'
-      +'<h3>'+esc(d.name)+'<span class="pr">'+esc(d.product||'?')+'</span>'
-      +'<span class="st">'+(idle?'대기':'실행 중')+'</span></h3>'
-      +'<div class="tc">'+(s.cur?esc(s.cur.tc_id)+' '+esc(s.cur.name).slice(0,30):'-')+'</div>'
+      +'<h3>'+esc(d.name)+grp+'<span class="st">'+(idle?'대기':'실행 중')+'</span></h3>'
+      +'<div class="tc">'+(s.cur?esc(s.cur.tc_id)+' '+esc(s.cur.name||'').slice(0,30):'-')+'</div>'
       +'<div class="wt">'+(s.wait?'기다리는 중 '+s.wait.elapsed.toFixed(0)+'초'
         +(s.wait.timeout?' / '+s.wait.timeout+'초':''):'')+'</div>'
       +'<div class="vv">'+(s.wait?esc(s.wait.value):'')+'</div>'
       +'<div class="tl">'+bars+'</div>'
       +'<div class="tl"><span style="color:#4ea672">통과 '+t.passed+'</span> &nbsp;'
       +'<span style="color:'+(t.failed?'#d05a52':'#8b8f98')+'">실패 '+t.failed+'</span> &nbsp;'
-      +'<span style="color:#8b8f98">스킵 '+t.skipped+'</span></div></div>';
+      +'<span style="color:#8b8f98">스킵 '+t.skipped+'</span>'
+      +(t.infra?' &nbsp;<span style="color:#b07fd0">장비 오류 '+t.infra+'</span>':'')+'</div></div>';
   }).join('') || '<div class="empty">config/duts.yaml 에 DUT 를 정의하세요</div>';
 }
 
-function pick(n){sel=n;drawGrid();pollLog();}
+const LBL={passed:['c-p','통과'],failed:['c-f','실패'],skipped:['c-s','스킵'],
+           infra:['c-i','장비 오류'],running:['c-r','진행']};
+
+function drawMatrix(){
+  if(!order.length){mx.innerHTML='<div class="empty">아직 실행된 TC 가 없습니다. '
+    +'다른 터미널에서 run_all.py 나 pytest 를 실행하세요</div>';return;}
+  const head='<tr><th class="n">TC</th>'+duts.map(d=>'<th>'+esc(d.name)+'</th>').join('')+'</tr>';
+  const rows=order.map(tc=>'<tr><td class="n" style="white-space:nowrap">'+esc(tc)+' <span style="color:var(--dim)">'
+    +esc((names[tc]||'').slice(0,28))+'</span></td>'
+    +duts.map(d=>{
+      const r=st[d.name].res[tc];
+      if(!r) return '<td><span class="cell c-n">·</span></td>';
+      const [c,l]=LBL[r.outcome]||['c-n',r.outcome];
+      return '<td><span class="cell '+c+'" onclick="cellPick(\''+d.name+'\',\''+tc+'\')">'+l+'</span></td>';
+    }).join('')+'</tr>').join('');
+  const keep=mx.scrollTop;
+  mx.innerHTML='<table>'+head+rows+'</table>';
+  mx.scrollTop=keep;
+  showDetail();
+}
+
+function cellPick(d,tc){pickCell=[d,tc]; sel=d; showDetail(); pollLog();}
+function showDetail(){
+  if(!pickCell){detail.classList.add('hide');return;}
+  const r=(st[pickCell[0]]||{res:{}}).res[pickCell[1]];
+  if(!r){detail.classList.add('hide');return;}
+  detail.classList.remove('hide');
+  const l=(LBL[r.outcome]||['','?'])[1];
+  detail.textContent=pickCell[0]+'  '+pickCell[1]+'  '+l
+    +(r.dur!=null?'  ('+r.dur+'초)':'')+'\n'+(r.reason||(r.outcome==='passed'?'사유 없음 (통과)':''));
+}
+
+function pick(n){sel=n;draw();pollLog();}
 
 async function pollLog(){
   if(!sel){log.textContent='';return;}
@@ -366,7 +454,7 @@ async function trend(){
     : '<div class="empty">2회 이상 실행돼야 집계됩니다</div>';
   fails.innerHTML = d.failures.length? '<table><tr><th>TC</th><th>사유</th></tr>'
     + d.failures.map(f=>'<tr><td style="white-space:nowrap">'+esc(f.tc_id)+'</td><td>'
-    + esc((f.reason||'').split('\\n').filter(x=>/사유|기대|FAIL/.test(x)).slice(0,2).join(' / ')
+    + esc((f.reason||'').split('\n').filter(x=>/사유|기대|FAIL|금지/.test(x)).slice(0,2).join(' / ')
       || (f.reason||'').slice(0,160))+'</td></tr>').join('')+'</table>'
     : '<div class="empty">실패 없음</div>';
 }

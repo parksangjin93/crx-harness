@@ -30,7 +30,9 @@
 # 에 {5,6,7,8} 로 박아뒀습니다. CH1~4 는 XVD302 에이징이 돌고 있어
 # 설정으로 풀 수 없게 코드에 둔 것입니다. 늘려야 하면 그 상수를 고치세요.
 pdu:
-  url: "http://127.0.0.1:8765/mcp/PDU"
+  # 2026-11-23: PDU 제어가 CoTermPowerMon.exe(8765) 에서 CoTerm 본체(CoTerm.ini [MCP] PORT=8767)로 옮겨짐.
+  # PC 재부팅 후 8765 가 없어 전 TC 가 'PDU 서버 응답 없음' 으로 setup ERROR 났던 것을 확인하고 변경.
+  url: "http://127.0.0.1:8767/mcp/PDU"
   timeout_s: 5.0
 
   # COM96 한 줄에 4대가 붙습니다. 명령 사이 최소 간격(초).
@@ -51,7 +53,10 @@ defaults:
   # 미검출로 실패 - duts.yaml 쪽을 놓쳤던 게 원인으로 확인되어 반영).
   boot_timeout_s: 300
   shutdown_pattern: '\(LogWriter\) SHUTDOWN'
-  shutdown_timeout_s: 90
+  # 2026-10-19 실측: trx3208 +9s, vmc8pro +28s 로 90s 를 넘겨서(TC028/TC166)
+  # 150 으로 상향. boot_timeout_s 때처럼 harness/dut.py 쪽 클래스 기본값도
+  # 같이 맞춰뒀다 - 여기만 고치고 거기를 놓치면 다시 그 버그가 재현된다.
+  shutdown_timeout_s: 150
   default_timeout_s: 60
   off_settle_s: 8
   app_process: dvr_app
