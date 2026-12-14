@@ -939,5 +939,23 @@ vmc8pro가 이번 사이클 조금 거칠었음(TC001 Loader Start 30s 미검출
   - cp 뒤 확인(_check_written): 이번 실행에서 걸린 경우 없음(경고 0). 설정 TC 실패 0.
   - 나눠 보내기(16B/10ms): 효과 없고 오히려 나빠짐. 쓰기 명령 글자 빠짐이 11/20~12/10 약 20건/36,910명령(0.05%) -> 12/10 08:45~12/14 6건/1,510명령(0.4%). 빠진 자리가 줄의 78~79번째 바이트로 몰림(setting.ini.rness_bak 3건, setng.ini 2건, set.ini 1건). 이 기간 `input overrun` 줄은 0. 원인 미확정.
   - 조치 (crx-continuous/logsource.py): TX_CHUNK=0 으로 끔(한 번에 보냄). 10:51 로거 4개 재시작, 10:51:19~10:52:15 로그 공백.
-- vmc8pro TC233 TC 끝난 뒤 오류의 Call trace: cfg80211 regdb_fw_cb WARNING(regulatory.db 없음). 매 실행 55~64회 부팅 중에 나오던 것이 이번엔 종료 구간에 걸림.
+- vmc8pro TC233 TC 끝난 뒤 오류의 Call trace: cfg80211 regdb_fw_cb 의 커널 WARNING. 종료 구간(부팅 후 76초)에 1번. 12/3~12/14 실행 로그(4대 약 5,900부팅)에서 이 1건뿐이다. 매 부팅마다 54~69번 나오는 Call trace 는 TP2802(`__might_sleep`, KI-001)이고 regdb 가 아니다. 드문 건이라 known_issues 에 넣지 않음(계속 검출).
 - 감시 메모: 관리자 권한 터미널에서 띄운 run_all 은 명령줄이 안 읽혀 프로세스로는 실행 여부를 못 봄. summary.txt 생성과 dut_*.lock 으로 판단할 것.
+
+## 2026-12-14 쓰기 명령 길이 검사 + Reboot failed 제외(KI-004)
+
+- 백업: automation/backups/guard_ki_20261214 (dut.py, test_spec.py, conftest.py, scan.py, report.py, known_issues.yaml)
+- 수정 1 (harness/dut.py): `shell_guarded()` 추가. 파일을 만들거나 지우는 설정 명령 8곳(cp tmp->설정, rm tmp, 백업 cp, md5 기록, 백업·md5 rm, 원복 cp)에 적용.
+  - 장비로 보내는 꼴: `set -- '명령' 4821; if [ ${#1}$2 = <길이>4821 ]; then eval "$1"; else (exit 97); fi`
+  - 글자가 빠지면 길이가 달라 실행되지 않고 rc=97 -> 최대 3번 다시 보냄. 꼬리표는 매번 바뀌어서 앞 명령의 $1 이 남아 있어도 실행되지 않음.
+  - 세션에서 처음 쓸 때 장비 셸이 이 꼴을 처리하는지 확인(`_guard_probe`: 맞는 길이는 실행, 틀린 길이는 rc 97). 다르면 그 세션은 예전 방식으로 보냄.
+  - 작은따옴표가 든 명령(awk)은 감싸지 않음. 임시 파일을 만드는 awk 는 기존처럼 다시 읽어서 확인.
+  - 시험: Git 의 sh 로 감싼 줄에서 글자 1개·연속 2개 빠짐 223가지 전수 -> 엉뚱한 파일 0건(정상 실행 23, 실행 안 됨 199, 실행 없이 rc=0 1건 = `eval "$1"` 의 `$1` 통째 빠짐. 뒤의 다시 읽기·md5 확인이 걸러냄). 가짜 셸 6경우 통과(정상, 1회·2회 빠짐 후 성공, 계속 빠짐 -> SettingError·파일 그대로, 장비가 못 쓰는 경우 예전 방식, 작은따옴표 명령).
+  - 한계: 실기 미확인(장비는 busybox ash, 시험은 bash). 첫 실행에서 "길이 검사가 기대와 다름" 경고가 나오는지 볼 것. cp 뒤 확인(_check_written)과 md5 재시도는 그대로 둠.
+- 수정 2 (harness/known.py 신규, test_spec.py, conftest.py, harness/scan.py): known_issues 항목에 `only`(그 금지 패턴 검출만 제외) / `before` / `after`(문맥 줄 수) 를 쓸 수 있게 함. 안 쓰면 예전과 같음(앞 5줄, 뒤 40줄, 모든 금지 패턴).
+- 수정 3 (config/known_issues.yaml): KI-004. `reboot: Restarting system` 바로 뒤(3줄 이내)의 `Reboot failed -- System halted` 만 제외.
+  - 근거: 12/3~12/14 실행 로그에서 1,353건 전부 그 자리. 다른 자리 0건. 셸 reboot 마다 나오고 3~5초 뒤 정상 부팅.
+  - panic 뒤의 Reboot failed, 같은 구간의 Call trace 는 그대로 검출. 정상 동작 여부는 개발자 확인 전(미등록).
+- 수정 4 (harness/report.py): summary.txt 에 "reboot 뒤 Reboot failed N회 / 셸 reboot N회" 줄 추가(제외해도 횟수는 보이게).
+- 검증: 12/14 08:49 로그 재생 -> vmc 검출 12 -> 1(regdb Call trace 만 남음), trx 22 -> 0, xvm 0 -> 0, crx(12/10 06:13) 10 -> 0. KI-001/003 제외 건수는 옛 규칙과 같음. 지어낸 panic 은 4종 모두 검출. 요약 줄은 vmc 사본으로 "11회 / 11회" 확인. pytest 는 안 돌림(py_compile 만).
+- TC(spec_v2.xlsx)는 안 고침. 12/3 이후 135회 실행의 통과 아닌 결과를 전부 봤는데 12/8 수정 뒤 남은 것은 FW(xvm508 TC003/TC011 종료 멈춤), 장비(crx3212 CAM5 영상 없음 -> TC209/TC232), 단발(로그인 지연, PDU 타임아웃), 글자 빠짐(TC013/TC230/TC231, 하네스에서 조치)이고 판정 기준이 틀린 TC 는 없었음.

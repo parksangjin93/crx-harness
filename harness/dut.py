@@ -463,6 +463,80 @@ class UartDut(Dut):
                 pass
             return self._shell_once(cmd, timeout, check)
 
+    # ---------- 길이 검사로 감싼 쓰기 명령 ----------
+    #
+    # 2026-12-14: 장비로 가는 글자가 빠지면 'cp tmp .../setting.ini' 가
+    # '.../seting.ini' 로 도착해 엉뚱한 파일이 생긴다 (11/26~12/14 약 26건).
+    # cp 뒤 확인(_check_written)·md5 재시도로 TC 실패는 막았지만 파일이 남는 건 못 막는다.
+    # 그래서 파일을 만들거나 지우는 명령은 장비에서 길이를 먼저 재고, 맞을 때만 실행한다.
+    #
+    #   set -- '명령' 4821; if [ ${#1}$2 = 374821 ]; then eval "$1"; else (exit 97); fi
+    #
+    # - 명령 글자가 빠지면 길이가 달라져 실행되지 않고 rc=97 -> 다시 보낸다.
+    # - 꼬리표(4821)는 매번 바뀐다. 'set' 이 깨져 앞 명령의 $1 이 남아 있어도
+    #   꼬리표가 달라 실행되지 않는다.
+    # - 감싼 부분 자체가 깨지면 문법 오류라 줄 전체가 버려진다 (끝 표시가 안 와서
+    #   shell(retry=True) 가 한 번 다시 보낸다).
+    # 진짜 sh 로 글자 1~2개 빠짐 223가지를 돌려 엉뚱한 파일 0건을 확인했다.
+    # 남는 경우 1가지: 'eval "$1"' 의 '$1' 두 글자가 통째로 빠지면 실행 없이 rc=0.
+    # 이건 뒤의 다시 읽기·md5 확인이 걸러낸다.
+    _GUARD_RC = 97
+    _guard_ok: bool | None = None       # None = 아직 안 물어봄
+
+    @staticmethod
+    def _guard_wrap(cmd: str, tag: str) -> str:
+        return (f"set -- '{cmd}' {tag}; if [ ${{#1}}$2 = {len(cmd)}{tag} ]; "
+                f"then eval \"$1\"; else (exit {UartDut._GUARD_RC}); fi")
+
+    def _guard_probe(self) -> bool:
+        """
+        이 장비의 셸이 감싼 꼴을 제대로 처리하는지 세션에 한 번 확인한다.
+        길이가 맞으면 실행(rc 0 + 출력), 틀리면 rc 97 이어야 한다.
+        하나라도 다르면 감싸지 않고 예전 방식으로 보낸다 (지금보다 나빠지지 않게).
+        """
+        try:
+            good = self._guard_wrap("echo GRD_YES", "1357")
+            rc1, out1 = self.shell(good, timeout=20, check=False, retry=True)
+            wrong = self._guard_wrap("echo GRD_NO", "2468").replace("= 11", "= 12", 1)
+            rc2, out2 = self.shell(wrong, timeout=20, check=False, retry=True)
+        except InfraError as e:
+            print(f"[{self.cfg.name}] 경고: 길이 검사 확인 실패 ({str(e)[:60]}) - 감싸지 않고 보냄")
+            return False
+        # 에코된 명령줄에도 같은 글자가 있으므로 'echo' 가 없는 줄만 출력으로 본다.
+        yes = any("GRD_YES" in ln and "echo" not in ln for ln in out1.splitlines())
+        no = any("GRD_NO" in ln and "echo" not in ln for ln in out2.splitlines())
+        ok = rc1 == 0 and yes and rc2 == self._GUARD_RC and not no
+        if not ok:
+            print(f"[{self.cfg.name}] 경고: 길이 검사가 기대와 다름 "
+                  f"(맞는 길이 rc={rc1} 출력={yes}, 틀린 길이 rc={rc2} 출력={no}) - 감싸지 않고 보냄")
+        return ok
+
+    def shell_guarded(self, cmd: str, timeout: float = 30,
+                      check: bool = True) -> tuple[int, str]:
+        """
+        파일을 만들거나 지우는 명령용. 글자가 빠져 도착하면 실행하지 않고 다시 보낸다.
+        작은따옴표가 든 명령(awk)은 감싸지 않는다.
+        """
+        if "'" in cmd:
+            return self.shell(cmd, timeout=timeout, check=check, retry=True)
+        if self._guard_ok is None:
+            self._guard_ok = self._guard_probe()
+        if not self._guard_ok:
+            return self.shell(cmd, timeout=timeout, check=check, retry=True)
+        rc, out = -1, ""
+        for attempt in (1, 2, 3):
+            tag = f"{random.randint(1000, 9999)}"
+            rc, out = self.shell(self._guard_wrap(cmd, tag), timeout=timeout,
+                                 check=False, retry=True)
+            if rc != self._GUARD_RC:
+                break
+            self.guard_blocked = getattr(self, "guard_blocked", 0) + 1
+            print(f"[{self.cfg.name}] 경고: 명령 글자 빠짐 감지 - 실행 안 하고 다시 보냄 "
+                  f"({attempt}/3): {cmd[:60]}")
+        if check and rc != 0:
+            raise AssertionError(f"명령 실패 (rc={rc}): {cmd}\n{out}")
+        return rc, out
+
     def _shell_once(self, cmd: str, timeout: float, check: bool) -> tuple[int, str]:
         if not self._logged_in:
             self.ensure_login()
@@ -853,8 +927,8 @@ class UartDut(Dut):
                     if vals != [val] or lines != lines0:
                         why = f"임시 파일 검증 실패 (값 {vals}, 줄 수 {lines}/{lines0})"
                     else:
-                        rc, out = self.shell(f"cp {tmp} {path} && sync",
-                                             timeout=30, check=False, retry=True)
+                        rc, out = self.shell_guarded(f"cp {tmp} {path} && sync",
+                                                     timeout=30, check=False)
                         if rc != 0:
                             why = f"설정 파일 덮어쓰기 실패 (rc={rc})"
                         else:
@@ -864,7 +938,7 @@ class UartDut(Dut):
                 if attempt == 1:
                     print(f"[{self.cfg.name}] 경고: {key}={val} 쓰기 - {why} - 한 번 다시 함")
         finally:
-            self.shell(f"rm -f {tmp}", timeout=20, check=False, retry=True)
+            self.shell_guarded(f"rm -f {tmp}", timeout=20, check=False)
         raise SettingError(f"{key}={val} 쓰기 실패: {why} {out[:200]}")
 
     def _check_written(self, sec: str | None, key: str, val: str,
@@ -937,8 +1011,8 @@ class UartDut(Dut):
                     if vals != [val] or lines != lines0 + 1:
                         why = f"임시 파일 검증 실패 (값 {vals}, 줄 수 {lines}/{lines0}+1)"
                     else:
-                        rc, out = self.shell(f"cp {tmp} {path} && sync",
-                                             timeout=30, check=False, retry=True)
+                        rc, out = self.shell_guarded(f"cp {tmp} {path} && sync",
+                                                     timeout=30, check=False)
                         if rc != 0:
                             why = f"설정 파일 덮어쓰기 실패 (rc={rc})"
                         else:
@@ -949,7 +1023,7 @@ class UartDut(Dut):
                 if attempt == 1:
                     print(f"[{self.cfg.name}] 경고: {key}={val} 추가 - {why} - 한 번 다시 함")
         finally:
-            self.shell(f"rm -f {tmp}", timeout=20, check=False, retry=True)
+            self.shell_guarded(f"rm -f {tmp}", timeout=20, check=False)
         raise SettingError(f"{key}={val} 추가 실패: {why} {out[:200]}")
 
     def _md5(self, path: str) -> str | None:
@@ -1027,7 +1101,7 @@ class UartDut(Dut):
                 where = f"[{sec}]" if sec else "파일 전체"
                 raise SettingError(
                     f"{where} 에서 {key} 가 {n}개 (1개여야 함)")
-        self.shell(f"cp -p {path} {bak} && sync", timeout=30, retry=True)
+        self.shell_guarded(f"cp -p {path} {bak} && sync", timeout=30)
         self._setting_md5 = self._md5(bak)
         if not self._setting_md5:
             self._remove_bak()
@@ -1035,7 +1109,7 @@ class UartDut(Dut):
         # 백업의 md5 를 장비에도 남긴다. 키를 추가하면 설정 파일 줄 수가 백업과
         # 달라져서, 원복이 끊겼을 때 "줄 수가 같은가" 로는 백업이 온전한지 못 가린다.
         # 새 파일로만 쓰는 리다이렉트라 명령이 깨져도 설정 파일·백업은 안 건드린다.
-        self.shell(f"md5sum {bak} > {bak}.md5 && sync", timeout=30, check=False, retry=True)
+        self.shell_guarded(f"md5sum {bak} > {bak}.md5 && sync", timeout=30, check=False)
 
         changed: list[dict] = []
         try:
@@ -1074,8 +1148,8 @@ class UartDut(Dut):
 
     def _remove_bak(self) -> None:
         # 백업을 먼저 지운다. 뒤의 .md5 지우기가 깨져도 "백업 남음" 으로 오인하지 않는다.
-        self.shell(f"rm -f {self._setting_bak} && sync", timeout=20, check=False, retry=True)
-        self.shell(f"rm -f {self._setting_bak}.md5", timeout=20, check=False, retry=True)
+        self.shell_guarded(f"rm -f {self._setting_bak} && sync", timeout=20, check=False)
+        self.shell_guarded(f"rm -f {self._setting_bak}.md5", timeout=20, check=False)
 
     def restore_settings(self, reboot: bool = True) -> None:
         """백업으로 되돌린다. 백업이 없으면 할 일 없음."""
@@ -1109,7 +1183,7 @@ class UartDut(Dut):
         # cp 는 인자가 깨져도 대상을 비우지 않는다. md5 가 안 맞으면 한 번 더 한다.
         got = None
         for _ in (1, 2):
-            self.shell(f"cp {bak} {path} && sync", timeout=30, check=False, retry=True)
+            self.shell_guarded(f"cp {bak} {path} && sync", timeout=30, check=False)
             got = self._md5(path)
             if want and got == want:
                 break

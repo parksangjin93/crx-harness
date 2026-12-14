@@ -235,6 +235,12 @@ def write_summary(run_dir: Path, dut: str, product: str) -> Path:
         for at, tc, extra in hits:
             lines.append(f"  {at} {tc} {extra}".rstrip())
 
+    # 셸 reboot 뒤의 'Reboot failed -- System halted'. 2026-12-14 부터 금지 패턴에서
+    # 제외했으므로(known_issues KI-004) 횟수가 안 보이게 되지 않도록 여기서 센다.
+    rf = _mark_hits(run_dir, events, "Reboot failed -- System halted")
+    rb = _mark_hits(run_dir, events, "reboot: Restarting system")
+    lines.append(f"reboot 뒤 Reboot failed {len(rf)}회 / 셸 reboot {len(rb)}회 (알려진 항목 KI-004, 판정 제외)")
+
     # 앱 비정상 종료: "dvr_app is terminated... return code(N)" 에서 N 이 0 이 아닌 것.
     # 정상 종료는 0. 134 = abort, 139 = SEGV, 141 = SIGPIPE (128 + 신호 번호).
     # 종료 중에 죽으면 SHUTDOWN 로그가 안 나와 "종료 멈춤" 으로만 세어지므로 따로 보여준다

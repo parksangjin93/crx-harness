@@ -166,8 +166,8 @@ def product(request, dut_config) -> str:
 @pytest.fixture(scope="session")
 def forbidden() -> list[tuple[re.Pattern, str]]:
     cfg = yaml.safe_load((ROOT / "config" / "forbidden.yaml").read_text(encoding="utf-8"))
-    ki = yaml.safe_load((ROOT / "config" / "known_issues.yaml").read_text(encoding="utf-8"))
-    excludes = [re.compile(k["pattern"]) for k in (ki.get("known_issues") or [])]
+    from harness import known as _known
+    excludes = _known.load(ROOT / "config" / "known_issues.yaml")
     out = []
     for f in cfg["forbidden"]:
         out.append((re.compile(f["pattern"]), f["desc"]))

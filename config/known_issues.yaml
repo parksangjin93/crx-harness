@@ -38,3 +38,28 @@ known_issues:
       워크큐 워커를 깨우면서 워크큐 불변조건이 깨진다.
       SD 카드 스캔 때마다 재현. Tainted 상태로 동작은 계속된다.
       MMC 드라이버 수정 필요. 고쳐지면 이 항목을 지우고 재검증할 것.
+
+  # 아래부터는 범위를 좁힌 항목이다 (only / before / after - harness/known.py 참고).
+  - id: KI-004
+    pattern: "reboot: Restarting system"
+    only: "Reboot failed"
+    before: 3
+    after: 1
+    ticket: "미등록"
+    evidence: >
+      2026-12-03 ~ 12-14 하네스 실행 로그 (vmc8pro 50회, trx3208 49회, crx3212 50회).
+      'Reboot failed -- System halted' 1,353건 전부가 'reboot: Restarting system'
+      바로 다음 줄(3줄 이내)에 나왔다. 그 밖의 자리에서 나온 건 0건.
+      셸 reboot 는 vmc 372 / trx 570 / crx 466 회. xvm508 은 0건(reboot 을 안 씀).
+      3~5초 뒤 부트로더가 다시 올라와 정상 부팅된다.
+    note: >
+      SETTING TC 의 적용·원복 재부팅(셸 reboot)마다 나온다. 11/25 부터 매 실행
+      "TC 끝난 뒤 오류"(rc=1)의 대부분이 이것이었다 (12/14 08:49: vmc 4건, trx 9건).
+      커널이 스스로 리셋을 못 걸고 멈춘 뒤 다른 경로(MICOM 등)로 재시작되는 것으로
+      보이나 확인된 것은 아니다. 정상 동작인지는 개발자 확인이 필요하다.
+      제외 범위: 'reboot: Restarting system' 바로 뒤의 'Reboot failed' 줄만.
+      Kernel panic 뒤에 나오는 'Reboot failed' 는 앞에 Restarting system 이 없어서
+      그대로 걸리고, panic 자체도 따로 걸린다 (2026-09-24 trx3208, 11-25 crx3212 사례).
+      같은 구간의 Call trace 등 다른 금지 패턴은 제외하지 않는다.
+      횟수는 summary.txt 의 "reboot 뒤 Reboot failed" 줄에 계속 찍힌다.
+      FW 에서 고쳐지면 이 항목을 지우고 0건인지 확인할 것.

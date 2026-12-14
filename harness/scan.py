@@ -22,20 +22,16 @@ import yaml
 
 ROOT = Path(__file__).parent.parent
 CONFIG = ROOT / "config"
-CONTEXT_LINES = 40      # test_spec.py 와 같은 값
-
-
-def load_rules() -> tuple[list[tuple[re.Pattern, str]], list[dict]]:
+def load_rules():
+    """(금지 패턴 목록, 알려진 항목 목록). 제외 판단은 test_spec.py 와 같은 코드를 쓴다."""
+    from harness import known as _known
     fb = yaml.safe_load((CONFIG / "forbidden.yaml").read_text(encoding="utf-8"))
-    ki = yaml.safe_load((CONFIG / "known_issues.yaml").read_text(encoding="utf-8"))
     rules = [(re.compile(f["pattern"]), f["desc"]) for f in fb["forbidden"]]
-    known = ki.get("known_issues") or []
-    for k in known:
-        k["_rx"] = re.compile(k["pattern"])
-    return rules, known
+    return rules, _known.load(CONFIG / "known_issues.yaml")
 
 
 def scan(path: Path, context: int = 6) -> int:
+    from harness import known as _known
     rules, known = load_rules()
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     print(f"{path.name}  ({len(lines):,}줄)\n")
@@ -47,11 +43,10 @@ def scan(path: Path, context: int = 6) -> int:
         for rx, desc in rules:
             if not rx.search(text):
                 continue
-            ctx = "\n".join(lines[max(0, i - 5): i + CONTEXT_LINES])
-            by = next((k for k in known if k["_rx"].search(ctx)), None)
+            by = _known.excused(known, lines, i, rx.pattern)
             key = f"{desc} :: {rx.pattern}"
             if by:
-                excused.setdefault(f"{key} -> {by['id']}", []).append(i)
+                excused.setdefault(f"{key} -> {by.id}", []).append(i)
             else:
                 hits.setdefault(key, []).append(i)
 

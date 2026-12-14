@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import pytest
 
+from harness import known
 from harness.dut import DutTimeout, InfraError, SettingError
 from harness.verdict import run_tc
 
@@ -76,9 +77,8 @@ def check_forbidden(request, dut, forbidden):
             # 커널 스택 트레이스는 여러 줄에 걸쳐 있다.
             # 'Call trace:' 줄 자체에는 드라이버 이름이 없으므로
             # 줄 단위로 제외하면 known issue 가 걸러지지 않는다.
-            # 앞뒤 문맥까지 보고 판단한다.
-            ctx = "\n".join(lines[max(0, i - 5): i + CONTEXT_LINES])
-            if any(x.search(ctx) for x in excludes):
+            # 앞뒤 문맥까지 보고 판단한다 (범위는 항목마다 다를 수 있다 - harness/known.py).
+            if known.excused(excludes, lines, i, rx.pattern):
                 continue
             hits.append(f"[{desc}] {text[:120]}")
 
@@ -89,8 +89,8 @@ def check_forbidden(request, dut, forbidden):
             + "\n".join(uniq), pytrace=False)
 
 
-# 스택 트레이스 한 블록의 최대 길이. 실측상 tp2802 트레이스가 약 30줄이다.
-CONTEXT_LINES = 40
+# 스택 트레이스 한 블록의 최대 길이. 값은 harness/known.py 에 있다 (scan.py 와 공유).
+CONTEXT_LINES = known.CONTEXT_LINES
 
 
 def _mark(dut):
