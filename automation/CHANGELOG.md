@@ -960,4 +960,19 @@ vmc8pro가 이번 사이클 조금 거칠었음(TC001 Loader Start 30s 미검출
   - panic 뒤의 Reboot failed, 같은 구간의 Call trace 는 그대로 검출. 정상 동작 여부는 개발자 확인 전(미등록).
 - 수정 4 (harness/report.py): summary.txt 에 "reboot 뒤 Reboot failed N회 / 셸 reboot N회" 줄 추가(제외해도 횟수는 보이게).
 - 검증: 12/14 08:49 로그 재생 -> vmc 검출 12 -> 1(regdb Call trace 만 남음), trx 22 -> 0, xvm 0 -> 0, crx(12/10 06:13) 10 -> 0. KI-001/003 제외 건수는 옛 규칙과 같음. 지어낸 panic 은 4종 모두 검출. 요약 줄은 vmc 사본으로 "11회 / 11회" 확인. pytest 는 안 돌림(py_compile 만).
+- 실행 확인(12/14 16:52 ~ 12/15 07:27, 7회 x 4대, 새 코드): "TC 끝난 뒤 오류" 0건(그 전 2회는 trx 9, crx 5, vmc 4). summary 에 "reboot 뒤 Reboot failed 21회 / 셸 reboot 21회" 식으로 찍힘. 감싼 cp/rm/md5 기록이 장비에서 rc 0 으로 실행되는 것을 uart.log 에코로 확인(trx3208 12/15 06:25).
 - TC(spec_v2.xlsx)는 안 고침. 12/3 이후 135회 실행의 통과 아닌 결과를 전부 봤는데 12/8 수정 뒤 남은 것은 FW(xvm508 TC003/TC011 종료 멈춤), 장비(crx3212 CAM5 영상 없음 -> TC209/TC232), 단발(로그인 지연, PDU 타임아웃), 글자 빠짐(TC013/TC230/TC231, 하네스에서 조치)이고 판정 기준이 틀린 TC 는 없었음.
+
+## 2026-12-15 밤 실행(12/14 16:52 ~ 12/15 07:27, 7회) 분석 + 읽기 명령 길이 검사 + 로그인 재시도
+
+- 결과: 28건(7회 x 4대) 중 TC 실패 2, 장비오류 1. vmc8pro·crx3212 는 7회 모두 실패 0.
+  - xvm508 TC011 (12/14 16:52): FW 종료 멈춤. 이 실행 7/40회. 같은 실행 TC002 에서 dvr_app SEGV 1회(return code 255).
+  - xvm508 TC003 장비오류 (12/14 23:13): 부팅 45~60초에 Login incorrect 3번, 67초에 같은 비밀번호로 로그인됨. 하네스는 2번째에서 포기. 원인 미확정.
+  - trx3208 TC041 (12/15 06:26): 설정 읽기 awk 의 `{sec=$0` 가 `{s=$0` 로 도착(바로 앞 줄 `ttyS0: 1 input overrun(s)`). awk 가 rc 0 으로 끝나고 HVAL 줄이 없어 하네스가 "키 없음([])" 으로 읽음 -> "적용 직후 MAIN_STORAGE_TYPE 값이 []". 원복은 정상.
+  - 같은 trx3208 실행: HC died 5회(TC230~236), dvr_app SEGV 1회(07:24 TC236). 판정에는 안 걸림. 원인 안 봄.
+- 백업: automation/backups/guard_read_20261215/dut.py
+- 수정 1 (harness/dut.py): 길이 검사를 읽는 명령에도 적용. `_guard_wrap` 이 명령 안의 작은따옴표를 `'\''` 로 바꿔 넣음. `_setting_read`, `_add_anchor`, `_line_count`, `_md5`, 백업 `ls`, `cat bak.md5`, 임시 파일 만드는 awk 가 `shell_guarded` 로 나감. `_guard_probe` 에 따옴표 든 명령 확인 1개 추가(안 되면 그 세션은 예전 방식).
+  - 시험(Git sh + awk, 읽기 명령에서 글자 1개 빠짐 전수): 감싸지 않으면 211가지 중 37가지가 "rc 0 인데 틀린 값"(키 없음 32, 빈 값 4, 다른 값 1). 감싸면 305가지 중 1가지.
+- 수정 2 (harness/dut.py `_verify_settings`): 값이 기대와 다르면 한 번 더 읽고, 두 번 다 다를 때만 실패. 위 남은 1가지 대비.
+- 수정 3 (harness/dut.py `ensure_login`): Login incorrect 허용 2회 -> 4회.
+- 검증: 진짜 sh 를 가짜 장비로 쓴 시험 7항목 통과(probe, 감싼 읽기, TC041 꼴 재현 -> 막고 다시 보내 정확한 값, 쓰기 전체 흐름, 재확인 2경우, 따옴표 probe 실패 시 예전 방식). py_compile 통과. 실기 미확인(수정 때 07:28 실행이 도는 중이라 장비에 안 보냄).

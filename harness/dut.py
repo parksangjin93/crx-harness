@@ -391,7 +391,12 @@ class UartDut(Dut):
                 # 찍히는 경우가 있었다 - 상태로 한 번 더 걸러낸다.
                 if state == "PWD" and "Login incorrect" in t:
                     attempts += 1
-                    if attempts >= 2:
+                    # 2026-12-15: 2회 -> 4회. 12/14 23:13 xvm508 TC003 은 부팅 45~60초에
+                    # 세 번 거부되고(둘째에서 장비오류 처리) 네 번째에 같은 비밀번호로
+                    # 들어갔다. 12/8 vmc8pro 도 2회 거부로 장비오류. 원인은 못 좁혔다
+                    # (비밀번호는 에코가 없어 글자 빠짐 여부를 로그로 못 본다).
+                    # 비밀번호가 정말 틀리면 4번 다 거부되므로 결과는 같고 조금 늦을 뿐이다.
+                    if attempts >= 4:
                         raise InfraError(
                             f"로그인 거부됨 ({attempts}회). 계정 "
                             f"{self.cfg.login_user!r} 과 비밀번호를 확인하세요.\n"
@@ -483,9 +488,15 @@ class UartDut(Dut):
     _GUARD_RC = 97
     _guard_ok: bool | None = None       # None = 아직 안 물어봄
 
+    #
+    # 2026-12-15: 읽는 명령(awk)에도 쓴다. 12/15 06:26 trx3208 TC041 은 읽기 awk 의
+    # '{sec=$0' 가 '{s=$0' 로 도착해(직전에 input overrun) 키를 못 찾고 rc=0 으로 끝났고,
+    # 하네스는 "키 없음([])" 으로 읽어 실패 처리했다. 명령 안의 작은따옴표는 '\'' 로
+    # 바꿔 넣는다. 장비가 재는 길이는 원래 명령 길이 그대로다.
     @staticmethod
     def _guard_wrap(cmd: str, tag: str) -> str:
-        return (f"set -- '{cmd}' {tag}; if [ ${{#1}}$2 = {len(cmd)}{tag} ]; "
+        quoted = cmd.replace("'", "'\\''")
+        return (f"set -- '{quoted}' {tag}; if [ ${{#1}}$2 = {len(cmd)}{tag} ]; "
                 f"then eval \"$1\"; else (exit {UartDut._GUARD_RC}); fi")
 
     def _guard_probe(self) -> bool:
@@ -499,26 +510,28 @@ class UartDut(Dut):
             rc1, out1 = self.shell(good, timeout=20, check=False, retry=True)
             wrong = self._guard_wrap("echo GRD_NO", "2468").replace("= 11", "= 12", 1)
             rc2, out2 = self.shell(wrong, timeout=20, check=False, retry=True)
+            # 작은따옴표가 든 명령. 따옴표 처리가 맞으면 빈칸 두 개가 그대로 나온다.
+            quoted = self._guard_wrap("echo 'GRD_Q  OK'", "8642")
+            rc3, out3 = self.shell(quoted, timeout=20, check=False, retry=True)
         except InfraError as e:
             print(f"[{self.cfg.name}] 경고: 길이 검사 확인 실패 ({str(e)[:60]}) - 감싸지 않고 보냄")
             return False
         # 에코된 명령줄에도 같은 글자가 있으므로 'echo' 가 없는 줄만 출력으로 본다.
         yes = any("GRD_YES" in ln and "echo" not in ln for ln in out1.splitlines())
         no = any("GRD_NO" in ln and "echo" not in ln for ln in out2.splitlines())
-        ok = rc1 == 0 and yes and rc2 == self._GUARD_RC and not no
+        q = any("GRD_Q  OK" in ln and "echo" not in ln for ln in out3.splitlines())
+        ok = rc1 == 0 and yes and rc2 == self._GUARD_RC and not no and rc3 == 0 and q
         if not ok:
             print(f"[{self.cfg.name}] 경고: 길이 검사가 기대와 다름 "
-                  f"(맞는 길이 rc={rc1} 출력={yes}, 틀린 길이 rc={rc2} 출력={no}) - 감싸지 않고 보냄")
+                  f"(맞는 길이 rc={rc1} 출력={yes}, 틀린 길이 rc={rc2} 출력={no}, "
+                  f"따옴표 rc={rc3} 출력={q}) - 감싸지 않고 보냄")
         return ok
 
     def shell_guarded(self, cmd: str, timeout: float = 30,
                       check: bool = True) -> tuple[int, str]:
         """
-        파일을 만들거나 지우는 명령용. 글자가 빠져 도착하면 실행하지 않고 다시 보낸다.
-        작은따옴표가 든 명령(awk)은 감싸지 않는다.
+        설정 파일을 읽고 쓰는 명령용. 글자가 빠져 도착하면 실행하지 않고 다시 보낸다.
         """
-        if "'" in cmd:
-            return self.shell(cmd, timeout=timeout, check=check, retry=True)
         if self._guard_ok is None:
             self._guard_ok = self._guard_probe()
         if not self._guard_ok:
@@ -893,7 +906,7 @@ class UartDut(Dut):
         cmd = _AWK_GET.format(sec=sec or "", key=key, path=path)
         rc, out = -1, ""
         for attempt in (1, 2):
-            rc, out = self.shell(cmd, timeout=20, check=False, retry=True)
+            rc, out = self.shell_guarded(cmd, timeout=20, check=False)
             m = _HEND_RE.search(out)
             if rc == 0 and m and int(m.group(1)) > 0:
                 return _HVAL_RE.findall(out), int(m.group(1))
@@ -916,7 +929,7 @@ class UartDut(Dut):
         why, out = "", ""
         try:
             for attempt in (1, 2):
-                rc, out = self.shell(make, timeout=30, check=False, retry=True)
+                rc, out = self.shell_guarded(make, timeout=30, check=False)
                 if rc != 0:
                     why = f"임시 파일 생성 실패 (rc={rc})"
                 else:
@@ -976,7 +989,7 @@ class UartDut(Dut):
             cmd = _AWK_CNT.format(sec=sec or "", pfx=pfx, path=self.cfg.setting_path)
             m = None
             for _ in (1, 2):
-                rc, out = self.shell(cmd, timeout=20, check=False, retry=True)
+                rc, out = self.shell_guarded(cmd, timeout=20, check=False)
                 m = _HCNT_RE.search(out)
                 if rc == 0 and m:
                     break
@@ -1000,7 +1013,7 @@ class UartDut(Dut):
         why, out = "", ""
         try:
             for attempt in (1, 2):
-                rc, out = self.shell(make, timeout=30, check=False, retry=True)
+                rc, out = self.shell_guarded(make, timeout=30, check=False)
                 if rc != 0:
                     why = f"임시 파일 생성 실패 (rc={rc})"
                 else:
@@ -1027,14 +1040,14 @@ class UartDut(Dut):
         raise SettingError(f"{key}={val} 추가 실패: {why} {out[:200]}")
 
     def _md5(self, path: str) -> str | None:
-        _, out = self.shell(f"md5sum {path}", timeout=30, check=False, retry=True)
+        _, out = self.shell_guarded(f"md5sum {path}", timeout=30, check=False)
         m = _MD5_RE.search(out)
         return m.group(1) if m else None
 
     def _line_count(self, path: str) -> int | None:
         """파일 줄 수. 못 읽으면 None."""
-        rc, out = self.shell(f"awk 'END{{print \"HEND\" \"[\" NR \"]\"}}' {path}",
-                             timeout=20, check=False, retry=True)
+        rc, out = self.shell_guarded(f"awk 'END{{print \"HEND\" \"[\" NR \"]\"}}' {path}",
+                                     timeout=20, check=False)
         m = _HEND_RE.search(out)
         return int(m.group(1)) if rc == 0 and m else None
 
@@ -1075,7 +1088,7 @@ class UartDut(Dut):
         """
         path, bak = self.cfg.setting_path, self._setting_bak
         self.setting_skipped = []
-        rc, out = self.shell(f"ls {bak}", timeout=20, check=False, retry=True)
+        rc, out = self.shell_guarded(f"ls {bak}", timeout=20, check=False)
         if rc == 0:
             # 앞 TC 에서 원복이 안 끝났다. 그대로 새 백업을 뜨면 원본을 잃으므로
             # 먼저 되돌린다. 예전에는 여기서 InfraError 로 끝내서, 한 번 실패하면
@@ -1144,7 +1157,14 @@ class UartDut(Dut):
         for sec, key, val in items:
             got = self._setting_get(sec, key)
             if got != [val]:
-                raise SettingError(f"{when} {key} 값이 {got} (기대 {val!r})")
+                # 읽는 명령이 깨져 도착해 틀린 값이 나왔을 수 있다 (12/15 trx3208 TC041).
+                # 한 번 더 읽어 같은 값일 때만 실패로 본다.
+                again = self._setting_get(sec, key)
+                if again == [val]:
+                    print(f"[{self.cfg.name}] 경고: {when} {key} 첫 읽기 {got}, "
+                          f"다시 읽으니 {again} - 읽기 명령이 깨진 것으로 보고 진행")
+                    continue
+                raise SettingError(f"{when} {key} 값이 {again} (기대 {val!r})")
 
     def _remove_bak(self) -> None:
         # 백업을 먼저 지운다. 뒤의 .md5 지우기가 깨져도 "백업 남음" 으로 오인하지 않는다.
@@ -1154,7 +1174,7 @@ class UartDut(Dut):
     def restore_settings(self, reboot: bool = True) -> None:
         """백업으로 되돌린다. 백업이 없으면 할 일 없음."""
         path, bak = self.cfg.setting_path, self._setting_bak
-        rc, _ = self.shell(f"ls {bak}", timeout=20, check=False, retry=True)
+        rc, _ = self.shell_guarded(f"ls {bak}", timeout=20, check=False)
         if rc != 0:
             return
         want = getattr(self, "_setting_md5", None)
@@ -1166,7 +1186,7 @@ class UartDut(Dut):
             #  2) 없으면(예전 방식 백업, md5 기록이 깨짐) 줄 수가 설정 파일과 같은지 본다.
             # 어느 쪽이든 안 맞으면 덮지 않는다.
             want = self._md5(bak)
-            _, rec = self.shell(f"cat {bak}.md5", timeout=20, check=False, retry=True)
+            _, rec = self.shell_guarded(f"cat {bak}.md5", timeout=20, check=False)
             m = _MD5_RE.search(rec or "")
             if m:
                 if not want or m.group(1) != want:
@@ -1198,7 +1218,7 @@ class UartDut(Dut):
     def recover_leftover_settings(self) -> bool:
         """세션 시작 때 호출. 지난 실행이 원복 못 한 백업이 있으면 되돌린다."""
         self.ensure_login(timeout=180)
-        rc, _ = self.shell(f"ls {self._setting_bak}", timeout=20, check=False, retry=True)
+        rc, _ = self.shell_guarded(f"ls {self._setting_bak}", timeout=20, check=False)
         if rc != 0:
             return False
         print(f"[{self.cfg.name}] 원복 안 된 설정 백업 발견 -> 되돌리고 재부팅합니다")
