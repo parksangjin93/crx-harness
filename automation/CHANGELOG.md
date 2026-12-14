@@ -951,7 +951,9 @@ vmc8pro가 이번 사이클 조금 거칠었음(TC001 Loader Start 30s 미검출
   - 세션에서 처음 쓸 때 장비 셸이 이 꼴을 처리하는지 확인(`_guard_probe`: 맞는 길이는 실행, 틀린 길이는 rc 97). 다르면 그 세션은 예전 방식으로 보냄.
   - 작은따옴표가 든 명령(awk)은 감싸지 않음. 임시 파일을 만드는 awk 는 기존처럼 다시 읽어서 확인.
   - 시험: Git 의 sh 로 감싼 줄에서 글자 1개·연속 2개 빠짐 223가지 전수 -> 엉뚱한 파일 0건(정상 실행 23, 실행 안 됨 199, 실행 없이 rc=0 1건 = `eval "$1"` 의 `$1` 통째 빠짐. 뒤의 다시 읽기·md5 확인이 걸러냄). 가짜 셸 6경우 통과(정상, 1회·2회 빠짐 후 성공, 계속 빠짐 -> SettingError·파일 그대로, 장비가 못 쓰는 경우 예전 방식, 작은따옴표 명령).
-  - 한계: 실기 미확인(장비는 busybox ash, 시험은 bash). 첫 실행에서 "길이 검사가 기대와 다름" 경고가 나오는지 볼 것. cp 뒤 확인(_check_written)과 md5 재시도는 그대로 둠.
+  - 실기 확인(12/14 16:41, 14:34 실행 끝난 뒤, 사용자 승인): 4대 모두 맞는 길이는 실행(rc 0, 출력 있음), 틀린 길이와 글자 하나 빠진 명령은 rc 97 로 실행 안 됨. 보낸 건 echo 뿐.
+  - 한계: 하네스 실행 안에서의 동작(shell_guarded 경로, 재전송 경고)은 다음 실행에서 확인. cp 뒤 확인(_check_written)과 md5 재시도는 그대로 둠.
+  - 남은 파일 확인(같은 때): 4대의 /mnt/user0/config, /mnt/user0, /tmp 를 ls. 12/10~12/14 에코에 보였던 setng.ini, set.ini, setting.ini.rness_bak 은 실제로는 없음. 지운 것 없음. 사람이 만든 setting.ini.bak* 만 있음(그대로 둠).
 - 수정 2 (harness/known.py 신규, test_spec.py, conftest.py, harness/scan.py): known_issues 항목에 `only`(그 금지 패턴 검출만 제외) / `before` / `after`(문맥 줄 수) 를 쓸 수 있게 함. 안 쓰면 예전과 같음(앞 5줄, 뒤 40줄, 모든 금지 패턴).
 - 수정 3 (config/known_issues.yaml): KI-004. `reboot: Restarting system` 바로 뒤(3줄 이내)의 `Reboot failed -- System halted` 만 제외.
   - 근거: 12/3~12/14 실행 로그에서 1,353건 전부 그 자리. 다른 자리 0건. 셸 reboot 마다 나오고 3~5초 뒤 정상 부팅.
