@@ -446,7 +446,36 @@ class DaemonLogSource(LogSource):
 
     # ---------- 연결 ----------
 
+    def _paused_marker(self) -> Path | None:
+        """상시 프로그램이 포트를 내놓은 상태면 그 표시 파일, 아니면 None.
+
+        누군가 dut_<제품>.pause_request 를 만들면 상시 프로그램은 COM 포트를
+        반납하고 dut_<제품>.paused 를 남긴 채 기다린다 (CoTerm 등으로 직접
+        볼 때 쓰는 절차). 이 상태에서도 입력 소켓 접속은 받아 주기 때문에,
+        하네스는 로그가 한 줄도 안 오는 채로 180초를 기다리다
+        "셸 응답 없음" 으로 끝났다. 2026-12-10 10:18 에 만들어진 요청이 안
+        지워져서 crx3212 가 12/14 까지 실행 4번을 TC 0개로 끝냈다.
+        """
+        for pat in ("dut_*.pause_request", "dut_*.paused"):
+            try:
+                hits = sorted(self.base_log_dir.glob(pat))
+            except OSError:
+                hits = []
+            if hits:
+                return hits[0]
+        return None
+
     def start(self) -> None:
+        marker = self._paused_marker()
+        if marker is not None:
+            try:
+                when = datetime.fromtimestamp(marker.stat().st_mtime).strftime("%m/%d %H:%M")
+            except OSError:
+                when = "?"
+            raise DaemonUnavailable(
+                f"상시 로그가 일시정지 상태입니다 ({marker.name}, {when} 부터).\n"
+                "  누군가 COM 포트를 직접 쓰려고 연결 해제를 요청했습니다.\n"
+                f"  다 썼으면 그 프로그램에서 포트를 닫고 {marker.parent}\\dut_*.pause_request 를 지우세요.")
         try:
             sock = socket.create_connection(("127.0.0.1", self.control_port), timeout=10)
         except OSError as e:

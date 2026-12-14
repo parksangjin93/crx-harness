@@ -928,3 +928,16 @@ vmc8pro가 이번 사이클 조금 거칠었음(TC001 Loader Start 30s 미검출
 - 수정 2 (crx-continuous/logsource.py): SerialLogSource.write 가 16바이트씩 10ms 간격으로 보냄(TX_CHUNK/TX_GAP_S). 271자 명령 0.17초. 가짜 포트로 바이트 동일 확인. 백업 crx-continuous/backups/tx_pacing_20261210. 08:35 상시 로그 4개 재시작(하네스 안 도는 중 확인 후). overrun 이 실제로 줄었는지는 다음 실행 로그로 확인 필요.
 - 장비에 남았을 수 있는 파일(에코 기준, 안 지움): vmc8pro config/seting.ini, config/setting.ininc, /mnt/user0/settingharness_bak, /mnt/user0/confetting.ini / trx3208 config/seting.ini, config/set.ini, config/set, config/setting.ininc, /mnt/user0/configting.ini, /mnt/user0/settinarness_bak, /mnt/user0/setting.ini. / crx3212 config/seting.ini, config/setng.ini, config/i.
 - 08:45 정리(사용자 승인): ls 로 확인하니 실제 남은 건 trx3208 /mnt/user0/config/seting.ini, crx3212 /mnt/user0/config/setng.ini 두 개뿐. 둘만 rm. setting.ini md5 전후 동일(trx e0323cec..., crx 54ac5b2c...). vmc8pro 는 해당 파일 없음. setting.ini.bak525/bak650/bak_aich/bak_wifi 는 사람이 만든 백업이라 그대로 둠.
+
+## 2026-12-14 실행(08:49) 분석 + crx3212 상시 로그 일시정지 4일 + 나눠 보내기 끔
+
+- 결과: xvm508 37 passed / 2 failed(TC003, TC011 - FW 종료 멈춤 22/40회, SHUTDOWN 18/40). vmc8pro 46 passed / 0 failed. trx3208 51 passed / 0 failed. crx3212 0 TC(아래).
+- crx3212: 12/10 10:18:24 에 dut_CRX.pause_request 가 만들어지고 10:19:54 부터 CoTerm 이 COM41 을 열고 있었음. 상시 로그는 포트를 내놓고 대기. 그 뒤 실행 4번(12/10 14:38, 16:54, 12/11 09:58, 12/14 08:49)이 crx3212 만 "셸 응답 없음 (180s)" 로 TC 0개. 누가 요청했는지는 기록 없음.
+  - 조치(사용자 승인): CoTerm COM41 닫음, pause_request 삭제. 10:02 부터 로그 정상.
+  - 수정 (harness/logsource.py): DaemonLogSource.start 가 dut_*.pause_request / dut_*.paused 가 있으면 바로 DaemonUnavailable(요청 시각 포함) -> 그 DUT skip. 표시 파일은 지우지 않음. 백업 automation/backups/pause_check_20261214. 임시 폴더 시험 통과, 실기 미확인.
+- 12/10 수정 확인
+  - cp 뒤 확인(_check_written): 이번 실행에서 걸린 경우 없음(경고 0). 설정 TC 실패 0.
+  - 나눠 보내기(16B/10ms): 효과 없고 오히려 나빠짐. 쓰기 명령 글자 빠짐이 11/20~12/10 약 20건/36,910명령(0.05%) -> 12/10 08:45~12/14 6건/1,510명령(0.4%). 빠진 자리가 줄의 78~79번째 바이트로 몰림(setting.ini.rness_bak 3건, setng.ini 2건, set.ini 1건). 이 기간 `input overrun` 줄은 0. 원인 미확정.
+  - 조치 (crx-continuous/logsource.py): TX_CHUNK=0 으로 끔(한 번에 보냄). 10:51 로거 4개 재시작, 10:51:19~10:52:15 로그 공백.
+- vmc8pro TC233 TC 끝난 뒤 오류의 Call trace: cfg80211 regdb_fw_cb WARNING(regulatory.db 없음). 매 실행 55~64회 부팅 중에 나오던 것이 이번엔 종료 구간에 걸림.
+- 감시 메모: 관리자 권한 터미널에서 띄운 run_all 은 명령줄이 안 읽혀 프로세스로는 실행 여부를 못 봄. summary.txt 생성과 dut_*.lock 으로 판단할 것.
