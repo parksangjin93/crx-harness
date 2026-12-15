@@ -979,12 +979,13 @@ vmc8pro가 이번 사이클 조금 거칠었음(TC001 Loader Start 30s 미검출
 
 ## 2026-12-15 FW 쪽 현상 분석 (하네스 수정 없음, 12/3~12/15 실행 로그 기준)
 
-- xvm508 종료 멈춤 (1.1.0.RC3): 12/8 이후 ACC 사이클 1,119회 중 150회.
-  - 멈춘 150회 중 149회가 그 부팅에서 서버 웹소켓 업로드를 쓰고 있었음(`(dms4:WS) WebSocket recv`, `(dms4:uploader) CWebSocket send`). 웹소켓을 쓴 사이클은 266회 중 149회(56%) 멈춤, 안 쓴 사이클은 853회 중 1회.
-  - 멈춘 쪽 순서: `=== NetApp Off ====` -> `(dms4:WS) cancel net stop, 0, 0, 1` -> `websocket thread exit` 까지 나오고 `CDms4App::ExitInstance` 가 안 나옴(41/150 만 나옴). dvr_app 은 `wait network (N sec)` 를 세다가 SHUTDOWN 없이 전원 차단. 정상 쪽은 NetApp Off 1초 안에 ExitInstance -> `NET process Die`.
-  - 종료 시점에 전송이 진행 중이었는지(`send seq +` 뒤 `-` 유무)로는 안 갈림. `UPLOAD SETTING` 서버 명령도 정상 사이클에 더 많아 무관.
-  - 몰리는 시각: 12/8 11:48~13:43, 17:06~19:18 / 12/9 11:06~12:32 / 12/10 09:10~09:58, 14:43~15:07 / 12/11 10:03~11:44 / 12/14 08:56~10:40, 14:59~17:23. 전부 08:56~19:18 사이. 20시~08시는 약 600회 중 1회(12/15 01:45). 낮에도 0회인 구간이 있음(12/9 13~19시). 웹소켓 업로드가 언제 켜지는지는 모름(서버·네트워크 쪽 조건으로 추정, 미확인).
-- dvr_app SEGV: 4대 합쳐 9회, 전부 종료 중. 판정에는 TC223 구간에 걸릴 때만 잡힘.
-  - 인코더 콜백 4회: `CNvtAgent::vencThread -> newVideoData -> CNvtMaster::on_new_video_data -> CPipeLineVideoEnc::OnNewVideo`. `(encode) EndT IPipeLine_CleanUp()` 직후. xvm508 12/8 17:49, 12/14 16:54, 12/15 01:42 / vmc8pro 12/14 22:02.
-  - `CAudioHandle::OnNewBuffer` 1회(trx3208 12/15 07:24), `CMicomThread` 소멸자 1회(vmc8pro 12/10 01:41), 백트레이스가 로그에 안 남은 것 3회(vmc 12/8, trx 12/3, crx 12/9).
+- xvm508 종료 멈춤 (1.1.0.RC3): 12/8 이후 ACC OFF 종료 1,120회 중 148회 (`wait network` 40초 넘고 SHUTDOWN 없음 기준). 하네스 집계 150회에는 종료 중 SEGV 2건이 들어 있음.
+  - 조건은 11/26 초안(2e8a59_261120 / RC2.A6)과 같음: DMS7 웹소켓 부팅에서 `Websocket API Request >>>>> : UploadEvent(n)` 뒤, `CWebSocket send seq(n) ... +` 전에 ACC OFF. 멈춤 148건 전부 이 상태(같은 상태의 정상 1, SEGV 2).
+  - 웹소켓 부팅 263회 중 148회(56%) 멈춤, 웹소켓 미사용 857회 중 0회. `UploadEvent` 전송 시작 후 13회, 남은 요청 없음 98회는 전부 정상.
+  - 멈춘 쪽 순서: `=== NetApp Off ====` -> `(dms4:WS) cancel net stop, 0, 0, 1` -> `websocket thread exit` 뒤 `(dms4:uploader) upload exit done` 이 안 나옴. dvr_app 은 `wait network (53 sec)` 까지 세다가 SHUTDOWN 없이 전원 차단. 다음 부팅에 `AVFILE3: recovering journal` (147/147, 정상 뒤 0/966).
+  - 웹소켓 접속은 08~19시대에만 있었고 멈춤도 그 시간대뿐. 접속 방식이 무엇으로 정해지는지는 모름(서버 쪽 조건으로 추정, 미확인).
+- dvr_app SEGV: 4대 합쳐 9회, 전부 종료 중(ACC OFF 6, 셸 reboot 3). 판정에는 TC223 구간에 걸릴 때만 잡힘.
+  - 영상 콜백 6회: `CNvtAgent::vencThread -> newVideoData -> CNvtMaster::on_new_video_data -> CPipeLineVideoEnc::OnNewVideo`. `(encode) EndT IPipeLine_CleanUp()` 직후. xvm508 12/8 17:49, 12/14 16:54, 12/15 01:42 / vmc8pro 12/8 08:19, 12/14 22:02 / crx3212 12/9 13:46.
+  - `CAudioHandle::OnNewBuffer` 1회(trx3208 12/15 07:24), `CMicomThread` 소멸자 1회(vmc8pro 12/10 01:41), 백트레이스가 다른 로그와 섞여 못 읽은 것 1회(trx3208 12/3 15:54).
+- 위 두 건 개발자 전달 초안(미게시): `\\fs2\TEAM_ds1\FW팀\박상진\에이징랙\XVM508\2026-12-15_1.1.0.RC3_웹소켓_종료멈춤`, `...\공통\2026-12-15_RC11_RC3_종료중_dvr_app_SEGV_XVM508_VMC8PRO_TRX3208_CRX3212`.
 - USB 호스트 죽음(`xhci-hcd 2f0580000.u3hst: HC died`): vmc8pro 34/2,039부팅, trx3208 63/2,277, crx3212 30/2,278. vmc·trx 는 전부 부팅 후 47~58초. 직전에 `xHCI host not responding to stop endpoint command`, 직후 `rtk_btusb ... err -19`, ble 의 hci 명령 실패. 11/25 에 본 것과 같은 현상(그때는 rtk_btusb Oops 패닉까지 감). 이번 기간 패닉까지 간 것은 없음. xvm508 은 8회이고 시점이 다름(68~3,244초).
