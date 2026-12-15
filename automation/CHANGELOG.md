@@ -989,3 +989,12 @@ vmc8pro가 이번 사이클 조금 거칠었음(TC001 Loader Start 30s 미검출
   - `CAudioHandle::OnNewBuffer` 1회(trx3208 12/15 07:24), `CMicomThread` 소멸자 1회(vmc8pro 12/10 01:41), 백트레이스가 다른 로그와 섞여 못 읽은 것 1회(trx3208 12/3 15:54).
 - 위 두 건 개발자 전달 초안(미게시): `\\fs2\TEAM_ds1\FW팀\박상진\에이징랙\XVM508\2026-12-15_1.1.0.RC3_웹소켓_종료멈춤`, `...\공통\2026-12-15_RC11_RC3_종료중_dvr_app_SEGV_XVM508_VMC8PRO_TRX3208_CRX3212`.
 - USB 호스트 죽음(`xhci-hcd 2f0580000.u3hst: HC died`): vmc8pro 34/2,039부팅, trx3208 63/2,277, crx3212 30/2,278. vmc·trx 는 전부 부팅 후 47~58초. 직전에 `xHCI host not responding to stop endpoint command`, 직후 `rtk_btusb ... err -19`, ble 의 hci 명령 실패. 11/25 에 본 것과 같은 현상(그때는 rtk_btusb Oops 패닉까지 감). 이번 기간 패닉까지 간 것은 없음. xvm508 은 8회이고 시점이 다름(68~3,244초).
+
+## 2026-12-15 SEGV 공통 금지 패턴 + 로거 남은 lock 정리
+
+- `config/forbidden.yaml` 에 `SEGV: pid is` 추가. TC223 은 자기 ACC 사이클 구간만 봐서 12/3~12/15 의 9건 대부분이 판정에 안 잡혔음. 이제 어느 TC 구간에서 나든 그 TC 가 실패로 잡힘.
+  - 기존 로그 재확인: 11월~12/15 실행 493개에서 14줄(dvr_app 13, ADAS 1), 전부 실제 크래시. SEGV 가 없던 실행은 검출 0.
+  - FW 가 고쳐지기 전까지는 12일에 9번꼴로 실패가 찍힘(알려진 항목으로 빼지 않음, 초안은 fs2 에이징랙 `공통\2026-12-15_RC11_RC3_종료중_dvr_app_SEGV_...`).
+- crx-continuous `continuous_log.py`: 로거가 시작할 때 남아 있는 `dut_<제품>.lock` 을 지움. 12/15 08:33 PC 재시작으로 07:28 실행이 중간에 끊기면서 lock 4개가 남아 "실행 중"처럼 보였음. 남은 4개는 손으로 지움(로거 재시작 전까지는 옛 코드로 돎).
+- 07:28 실행은 summary 없이 끊김(4대 08:22~08:33 까지 기록). `d8799bb` 의 읽기 길이 검사·설정 재확인·로그인 4회는 아직 실행으로 확인 안 됨.
+- 백업: `automation/backups/forbidden_segv_20261215`, crx-continuous `backups/stale_lock_20261215`. py_compile 통과, pytest 는 안 돌림.

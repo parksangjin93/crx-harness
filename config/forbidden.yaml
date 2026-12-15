@@ -23,3 +23,7 @@ forbidden:
     desc: "프로세스 크래시"
   - pattern: "Tombstone written"
     desc: "네이티브 크래시"
+  # 2026-12-15 추가. TC223 은 자기 ACC 사이클 구간만 봐서 다른 TC 구간의 크래시를 놓쳤다.
+  # 11월~12/15 실행 493개 재확인: 14줄(dvr_app 13, ADAS 1), 전부 실제 크래시.
+  - pattern: "SEGV: pid is"
+    desc: "앱 크래시(SEGV 핸들러 로그)"
