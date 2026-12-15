@@ -998,3 +998,12 @@ vmc8pro가 이번 사이클 조금 거칠었음(TC001 Loader Start 30s 미검출
 - crx-continuous `continuous_log.py`: 로거가 시작할 때 남아 있는 `dut_<제품>.lock` 을 지움. 12/15 08:33 PC 재시작으로 07:28 실행이 중간에 끊기면서 lock 4개가 남아 "실행 중"처럼 보였음. 남은 4개는 손으로 지움(로거 재시작 전까지는 옛 코드로 돎).
 - 07:28 실행은 summary 없이 끊김(4대 08:22~08:33 까지 기록). `d8799bb` 의 읽기 길이 검사·설정 재확인·로그인 4회는 아직 실행으로 확인 안 됨.
 - 백업: `automation/backups/forbidden_segv_20261215`, crx-continuous `backups/stale_lock_20261215`. py_compile 통과, pytest 는 안 돌림.
+
+## 2026-12-16 ACC OFF 무반응 때 한 번 다시 끄기
+
+- 12/15 11:39, 19:07 실행 확인. 실패는 xvm508 TC011(11:39, 웹소켓 종료 멈춤 11/40회의 결과, 19:07 실행은 멈춤 0회)과 vmc8pro TC146 장비오류(19:07) 2건. SEGV 0회, `SEGV: pid is` 패턴 오검출 없음. trx3208 은 11:39:45 에 남은 설정 백업을 찾아 되돌림(`recover_leftover_settings` 실기 확인).
+- vmc8pro TC146: 20:13:54 ACC OFF 뒤 `ACC Remove`, `SHUTDOWN` 둘 다 없음. 다음 TC 가 20:17:10 에 다시 끄자 20:17:17 `ACC Remove`, 이후 정상. 12/15 07:28 TC038(219초)과 같은 모양. 12/10 이후 vmc8pro 759회 중 2회, 다른 3대는 120초 넘게 늦은 적 없음. 그 시각 다른 DUT 의 PDU 조작 없음, 되읽기 통과. 릴레이 쪽인지 장비 쪽인지는 로그로 못 가림(CoTerm 에 PDU 명령 기록 없음).
+- 수정 (harness/dut.py `acc_cycle`): 둘 다 안 나오면 ACC 를 켜고 2초 뒤 다시 끈 다음 `ACC Remove`(90초), `SHUTDOWN`(150초)을 한 번 더 기다림. 그래도 없으면 예전처럼 InfraError. 15초 시점에는 다시 끄지 않음(`ACC Remove` 는 평소에도 2~59초 늦게 찍히는 사이클이 절반 가까이 됨).
+- 기록: `acc_cycle` 이벤트에 `off_retry` 추가(verdict.py). 요약에 "ACC OFF 무반응(다시 끔) N회 / ACC 사이클 N회" 줄, 상세 리포트 TC 항목에도 표시(report.py). 판정에서 빼지 않음.
+- 검증: 가짜 장비로 6경우(정상, ACC Remove 만 놓침, 무반응 뒤 재시도 성공, 무반응 2번, 종료 멈춤, 종료 멈춤 strict) 확인. py_compile 통과. 실기 미확인, pytest 는 안 돌림.
+- 백업: `automation/backups/acc_off_retry_20261216`.

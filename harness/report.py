@@ -218,6 +218,13 @@ def write_summary(run_dir: Path, dut: str, product: str) -> Path:
         if hangs:
             ids = list(dict.fromkeys(e.get("tc_id", "?") for e in hangs))
             lines.append("  " + " ".join(ids))
+        # ACC 를 껐는데 ACC Remove 도 SHUTDOWN 도 없어서 켰다 다시 끈 사이클.
+        # 릴레이 쪽인지 장비 쪽인지 모르는 상태라 판정에서 빼지 않고 횟수만 보여준다.
+        retries = [e for e in cycles if e.get("off_retry")]
+        lines.append(f"ACC OFF 무반응(다시 끔) {len(retries)}회 / ACC 사이클 {len(cycles)}회")
+        if retries:
+            ids = list(dict.fromkeys(e.get("tc_id", "?") for e in retries))
+            lines.append("  " + " ".join(ids))
 
     # 워치독 리셋: 부팅 로그의 '(LogWriter) WATCHDOG'. 어느 TC 도중이든 실행 전체에서 센다.
     # TC 판정과 무관하게 지나갈 수 있어서(2026-11-25 crx3212 TC011) 여기서 따로 보여준다.
@@ -315,6 +322,8 @@ def write_detail_report(run_dir: Path, dut: str, product: str,
                             "duration_s": None, "steps": [], "absent_hits": []}
             order.append(tid)
         info = tc_info[tid]
+        if k == "acc_cycle" and e.get("off_retry"):
+            info["off_retries"] = info.get("off_retries", 0) + 1
         if k == "acc_cycle" and e.get("hang"):
             info["hangs"] = info.get("hangs", 0) + 1
         elif k == "tc_start":
@@ -356,6 +365,9 @@ def write_detail_report(run_dir: Path, dut: str, product: str,
             lines.append(f"- 이름: {info['name']}")
         if info.get("duration_s") is not None:
             lines.append(f"- 소요: {info['duration_s']}s")
+        if info.get("off_retries"):
+            lines.append(f"- ACC OFF 무반응 {info['off_retries']}회: 껐는데 ACC Remove 도 "
+                         "SHUTDOWN 도 없어 켰다 다시 끔")
         if info.get("hangs"):
             lines.append(f"- 종료 멈춤 {info['hangs']}회: ACC OFF 후 SHUTDOWN 로그 없이 "
                          "강제 차단됨 (본 검사는 그대로 진행)")

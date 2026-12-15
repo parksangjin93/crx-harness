@@ -99,6 +99,12 @@ class DutTimeout(Exception):
     """기대한 이벤트가 시간 내에 발생하지 않음 -> FW 결함 후보"""
 
 
+# ACC OFF 무반응 때 다시 끄기(acc_cycle). 켠 뒤 이만큼 두고 다시 끈다.
+ACC_OFF_RETRY_GAP_S = 2.0
+# 다시 끈 뒤 ACC Remove 를 기다리는 시간. 평소 늦게 찍히는 최대(59초)보다 길게.
+ACC_OFF_RETRY_REMOVE_TIMEOUT_S = 90.0
+
+
 class InfraError(Exception):
     """릴레이/시리얼/케이블 등 장비 문제 -> 테스트 실패로 집계하지 않는다"""
 
@@ -685,7 +691,8 @@ class UartDut(Dut):
         self.relay.set(ch, False)
         restored = False
         success = False
-        note = {"action": "ACC_CYCLE", "hang": False, "ok": False}
+        note = {"action": "ACC_CYCLE", "hang": False, "ok": False,
+                "off_retry": False}
         self.cycle_notes.append(note)
         try:
             # 1. 자극이 먹었는지부터 확인한다.
@@ -699,36 +706,61 @@ class UartDut(Dut):
             #    실제로 자극이 먹혔는지 교차 확인한다: SHUTDOWN 까지
             #    나오면 ACC Remove 하나 놓친 건 넘어가고, SHUTDOWN 마저
             #    안 나오면 그때는 진짜 배선 문제로 보고 InfraError 를 낸다.
-            acc_remove_seen = True
-            try:
-                wait(self.cfg.acc_remove_pattern,
-                              self.cfg.acc_remove_timeout_s)
-            except DutTimeout:
-                acc_remove_seen = False
+            #
+            #    2026-12-16: 둘 다 안 나오면 바로 포기하지 않고 ACC 를 한 번
+            #    켰다 다시 끈다. vmc8pro 12/15 07:28 TC038, 19:07 TC146 에서
+            #    OFF 뒤 200초 넘게 아무 반응이 없다가 다음 TC 가 다시 끄자
+            #    정상 종료했다(12/10 이후 759회 중 2회). 릴레이가 안 떨어진
+            #    것인지 장비가 놓친 것인지는 로그로 못 가린다. 그래서 숨기지
+            #    않고 note["off_retry"] 로 남겨 요약에 횟수를 보여준다.
+            #    ACC Remove 는 평소에도 2~59초 늦게 찍히는 일이 흔해서
+            #    (15초 안에 안 나와도 SHUTDOWN 은 나옴) 15초 시점에는 다시
+            #    끄지 않는다. 멀쩡히 종료 중인 장비를 건드리게 된다.
+            for attempt in (1, 2):
+                acc_remove_seen = True
+                try:
+                    wait(self.cfg.acc_remove_pattern,
+                         self.cfg.acc_remove_timeout_s if attempt == 1
+                         else ACC_OFF_RETRY_REMOVE_TIMEOUT_S)
+                except DutTimeout:
+                    acc_remove_seen = False
 
-            # 2. 종료 시퀀스. 여기서부터는 FW 동작이므로 DutTimeout 그대로 올린다.
-            try:
-                wait(self.cfg.shutdown_pattern, self.cfg.shutdown_timeout_s)
-            except DutTimeout as e:
-                if not acc_remove_seen:
-                    raise InfraError(
-                        f"ACC 를 끊었으나 '{self.cfg.acc_remove_pattern}' 도 "
-                        f"'{self.cfg.shutdown_pattern}' 도 안 나왔습니다 (CH{ch}).\n"
-                        "  배선 또는 pdu_channel 을 확인하세요.") from e
-                # 2026-11-25: 종료 멈춤. ACC Remove 는 나왔는데 SHUTDOWN 이 없다.
-                # xvm508 1.1.0.RC2.A6 은 POWER OFF SYNC 60초 뒤 강제 차단돼서
-                # 이 줄이 안 나온다(11/25 08:40 실행 19건). 여기서 TC 를 끝내면
-                # 종료와 무관한 TC(DSM/ADAS 초기화 등)의 본 검사가 실행되지 않아
-                # 결과를 알 수 없다. 그래서 멈춤은 기록만 하고 전원을 다시 넣어
-                # 본 검사를 진행한다. 멈춤 자체의 판정은 TAG=shutdown_strict 인
-                # TC(TC227)가 맡는다 - 그 TC 에서는 지금처럼 자극 실패로 올린다.
-                # 장비가 실제로 안 꺼졌다면 아래 Loader Start 대기에서 실패한다.
-                note["hang"] = True
-                if self.shutdown_strict:
-                    raise
-                print(f"[{self.cfg.name}] 경고: 종료 멈춤 - "
-                      f"'{self.cfg.shutdown_pattern}' 미검출 "
-                      f"({self.cfg.shutdown_timeout_s}s). 기록하고 부팅으로 진행")
+                # 2. 종료 시퀀스. 여기서부터는 FW 동작이므로 DutTimeout 그대로 올린다.
+                try:
+                    wait(self.cfg.shutdown_pattern, self.cfg.shutdown_timeout_s)
+                    break
+                except DutTimeout as e:
+                    if not acc_remove_seen:
+                        if attempt == 2:
+                            raise InfraError(
+                                f"ACC 를 끊었으나 '{self.cfg.acc_remove_pattern}' 도 "
+                                f"'{self.cfg.shutdown_pattern}' 도 안 나왔습니다 "
+                                f"(CH{ch}, 다시 꺼도 같음).\n"
+                                "  배선 또는 pdu_channel 을 확인하세요.") from e
+                        note["off_retry"] = True
+                        print(f"[{self.cfg.name}] 경고: ACC OFF 무반응 - "
+                              f"'{self.cfg.acc_remove_pattern}', "
+                              f"'{self.cfg.shutdown_pattern}' 둘 다 미검출. "
+                              f"CH{ch} 를 켰다 다시 끕니다")
+                        self.relay.set(ch, True)
+                        time.sleep(ACC_OFF_RETRY_GAP_S)
+                        self.relay.set(ch, False)
+                        continue
+                    # 2026-11-25: 종료 멈춤. ACC Remove 는 나왔는데 SHUTDOWN 이 없다.
+                    # xvm508 1.1.0.RC2.A6 은 POWER OFF SYNC 60초 뒤 강제 차단돼서
+                    # 이 줄이 안 나온다(11/25 08:40 실행 19건). 여기서 TC 를 끝내면
+                    # 종료와 무관한 TC(DSM/ADAS 초기화 등)의 본 검사가 실행되지 않아
+                    # 결과를 알 수 없다. 그래서 멈춤은 기록만 하고 전원을 다시 넣어
+                    # 본 검사를 진행한다. 멈춤 자체의 판정은 TAG=shutdown_strict 인
+                    # TC(TC227)가 맡는다 - 그 TC 에서는 지금처럼 자극 실패로 올린다.
+                    # 장비가 실제로 안 꺼졌다면 아래 Loader Start 대기에서 실패한다.
+                    note["hang"] = True
+                    if self.shutdown_strict:
+                        raise
+                    print(f"[{self.cfg.name}] 경고: 종료 멈춤 - "
+                          f"'{self.cfg.shutdown_pattern}' 미검출 "
+                          f"({self.cfg.shutdown_timeout_s}s). 기록하고 부팅으로 진행")
+                    break
             if not note["hang"] and not acc_remove_seen:
                 print(f"[{self.cfg.name}] 경고: "
                       f"'{self.cfg.acc_remove_pattern}' 미검출했지만 "
