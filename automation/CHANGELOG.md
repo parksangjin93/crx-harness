@@ -1007,3 +1007,19 @@ vmc8pro가 이번 사이클 조금 거칠었음(TC001 Loader Start 30s 미검출
 - 기록: `acc_cycle` 이벤트에 `off_retry` 추가(verdict.py). 요약에 "ACC OFF 무반응(다시 끔) N회 / ACC 사이클 N회" 줄, 상세 리포트 TC 항목에도 표시(report.py). 판정에서 빼지 않음.
 - 검증: 가짜 장비로 6경우(정상, ACC Remove 만 놓침, 무반응 뒤 재시도 성공, 무반응 2번, 종료 멈춤, 종료 멈춤 strict) 확인. py_compile 통과. 실기 미확인, pytest 는 안 돌림.
 - 백업: `automation/backups/acc_off_retry_20261216`.
+
+## 2026-12-16 TC237~TC240 추가 (Jira 완료 일감 대조)
+
+- 검증 댓글을 단 완료 일감(미분류 247건)을 본문·spec·랙 로그·소스와 대조. 초안은 `..\backfill\crx_tc_draft_20261216.md`.
+- spec_v2.xlsx SPEC 211~222행 추가(56 -> 60 TC). 모두 ACC_CYCLE + 로그 판정, TAG fresh_boot.
+  - TC237 XVM 로그인 프롬프트 `XVM-508 login:` [XVM-16]. 12/14~16 부팅 499/499.
+  - TC238 XVM `RecorderFWVersion : XVM508_` [XVM-4, XVM-189]. 490/499, 나머지 9회는 줄 자체가 없음(약 2% 미검출 가능).
+  - TC239 XVM BSD LIB `CHI_DB_XT0_1.2.0` + `BSD statistics.. ch3` [XVM-285, XVM-277, XVM-193]. 버전 499/499, 통계는 ACC 112초 이상 켠 부팅 29/29.
+  - TC240 CRX `NPOE (skip|hold) RESET_PSE` 있고 `NPOE send RESET_PSE` 없음 [CRX3212-456]. 620/627, 리셋 0회.
+- 안 넣은 초안: TC241(PoE 버전 줄, Wi-Fi 커널 메시지가 끼어 93%), TC244(GVALUE 0 설정, 앱이 setting.ini 를 고쳐 쓰는지 미확인).
+- 12/16 16:30 읽기 명령으로 실기 확인(XVM508 1.1.0.RC3, VMC8PRO RC11). spec 에는 아직 안 넣음.
+  - TC242: ca-bundle.crt 에 emsign 0, Baltimore 0 (인증서 117개). `grep -c` 는 0 일 때 rc=1 이지만 SHELL_CHECK 는 출력만 봄.
+  - TC243: `overlay on /etc type overlay (rw,relatime,lowerdir=/etc,upperdir=/tmp/overlayfs/etc/upper/,...)`.
+  - TC245: VMC8PRO `/mnt/user0/config/setting.ini` 에 `MODEL=3412` 1줄.
+- 검증: harness.spec.load 로 읽어 기존 56 TC 내용 변화 없음 확인, 새 TC 문구를 12/16 08:14 실행 로그에 대입. 실행으로는 미확인, pytest 는 안 돌림.
+- 백업: `spec_v2.xlsx.bak_20261216_tc237_240`.
