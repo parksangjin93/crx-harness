@@ -1023,3 +1023,24 @@ vmc8pro가 이번 사이클 조금 거칠었음(TC001 Loader Start 30s 미검출
   - TC245: VMC8PRO `/mnt/user0/config/setting.ini` 에 `MODEL=3412` 1줄.
 - 검증: harness.spec.load 로 읽어 기존 56 TC 내용 변화 없음 확인, 새 TC 문구를 12/16 08:14 실행 로그에 대입. 실행으로는 미확인, pytest 는 안 돌림.
 - 백업: `spec_v2.xlsx.bak_20261216_tc237_240`.
+
+## 2026-12-17 TC242·TC243·TC245 추가, 12/16 17:00~12/17 09:55 실행 8회 확인
+
+- spec_v2.xlsx SPEC 223~229행 추가(60 -> 63 TC). 셋 다 ACC_CYCLE + SHELL_CHECK. 12/16 16:30 읽기 명령으로 실기 확인한 값 그대로.
+  - TC242 XVM ca-bundle.crt 에 emsign 0, Baltimore 0 [XVM-278, XVM-316].
+  - TC243 XVM `mount | grep ' /etc '` 에 `upperdir=/tmp/overlayfs/etc/upper` [XVM-126].
+  - TC245 VMC `/mnt/user0/config/setting.ini` 의 `MODEL=3412` [CRX3212-116].
+  - 백업 `spec_v2.xlsx.bak_20261217_tc242_245`. harness.spec.load 로 기존 60 TC 변화 없음 확인. 실행으로는 미확인.
+- 실행 8회(run_until, 4대): TC237~TC240 은 8회 모두 통과.
+- 실패·검출
+  - trx3208 TC146 2회(12/17 00:31, 06:55): 종료 중 `i2c_write i2c#0 iaddr:0x44 write failed!!`. TRX-89 실제 재현.
+  - vmc8pro 12/17 01:52 TC014: 종료 중 `SEGV: pid is 594 : name is dvr_app`, 종료 코드 255, 종료 멈춤 1회. `(encode) EndT IPipeLine_CleanUp()` 바로 뒤. 12/15 에 넣은 금지 패턴이 실기에서 처음 검출.
+  - crx3212 12/17 02:55 TC223: `reboot: Power down` 1.2초 뒤 `Kernel panic - not syncing: Attempted to kill init!`, 10초 뒤 재부팅. 11/26 초안 건과 같은 모양.
+  - xvm508 12/16 21:51 TC034: 오검출. 찾는 줄이 UART 에서 `(IntDelete) ` / `DISK(INT) START OVERWRITE INIT!` 두 줄로 끊김. 장비 동작은 정상.
+  - xvm508 12/17 08:22 TC035 끝난 뒤 `Call trace:`: 오검출. KI-003(`worker_enter_idle` WARNING) 인데 머리줄이 24줄 위에 있고(기본 before 5줄) 트레이스 본문은 전원 차단으로 잘림.
+  - xvm508 종료 멈춤 6회(12/16 17:00 실행 5회, 12/17 09:02 1회): 전부 `wait network (N sec)` 반복. 4회는 ACC Remove 앞뒤 3초 안에 `UploadEvent` 요청이 보임.
+- ACC 조작 무반응
+  - `off_retry` 3회 실기 동작, 3회 모두 재시도 뒤 정상: crx3212 12/16 17:12 TC007(169초 무반응, 다시 끄고 2초 뒤 ACC Remove), xvm508 12/16 23:40 TC014(168초), xvm508 12/16 17:21 TC011.
+  - xvm508 TC011 은 OFF 무반응이 아님: 17:20:11 `Power down` 뒤 ACC ON 에 부팅이 안 된 상태였고, 재시도의 ON 에서 17:24:26 부팅. 직전 TC010 실패(`Loader Start` 30초 미검출)가 이 건. ON 쪽 재시도는 아직 없음.
+  - 12/15 이후 무반응이 vmc8pro, crx3212, xvm508 에서 나옴. 릴레이 쪽인지 장비 쪽인지는 못 가림.
+- 디버그 메시지 집계(부팅 약 1,550회): spec 에 없는 TC 후보 3개(저장장치 probe 결과 OK, ADAS state=READY, CRX IP 카메라 ONVIF 연결). 아직 초안 전.
