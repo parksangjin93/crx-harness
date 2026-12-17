@@ -27,6 +27,10 @@ known_issues:
 
   - id: KI-003
     pattern: "wq_worker_sleeping|wq_worker_waking_up|worker_enter_idle"
+    # 2026-12-17: WARNING 머리줄은 'Call trace:' 보다 24줄쯤 위에 있다 (레지스터 덤프가 사이에 낌).
+    # 평소에는 뒤따르는 스택 줄로 맞지만, 종료 중 전원이 끊겨 스택이 잘리면 기본(앞 5줄)으로는
+    # 못 맞춘다 (xvm508 12/17 08:22 TC035). 그래서 앞 30줄까지 본다.
+    before: 30
     ticket: "미등록"
     evidence: >
       2026-09-09 live 실행. CRX3212 8+5건, XVM508 12건. 4대 전부 재현.

@@ -196,7 +196,8 @@ def _run_tc_body(dut: Dut, tc: TestCase, default_timeout: float, ev) -> TcResult
             dut.shutdown_strict = False
             for n in dut.cycle_notes:
                 ev.emit("acc_cycle", tc_id=tc.tc_id, hang=n["hang"], ok=n["ok"],
-                        off_retry=bool(n.get("off_retry")))
+                        off_retry=bool(n.get("off_retry")),
+                        on_retry=bool(n.get("on_retry")))
             dut.cycle_notes = []
         if FRESH_BOOT_TAG in tc.tags:
             dropped = _drop_before_last_boot(dut)

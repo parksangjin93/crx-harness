@@ -1044,3 +1044,15 @@ vmc8pro가 이번 사이클 조금 거칠었음(TC001 Loader Start 30s 미검출
   - xvm508 TC011 은 OFF 무반응이 아님: 17:20:11 `Power down` 뒤 ACC ON 에 부팅이 안 된 상태였고, 재시도의 ON 에서 17:24:26 부팅. 직전 TC010 실패(`Loader Start` 30초 미검출)가 이 건. ON 쪽 재시도는 아직 없음.
   - 12/15 이후 무반응이 vmc8pro, crx3212, xvm508 에서 나옴. 릴레이 쪽인지 장비 쪽인지는 못 가림.
 - 디버그 메시지 집계(부팅 약 1,550회): spec 에 없는 TC 후보 3개(저장장치 probe 결과 OK, ADAS state=READY, CRX IP 카메라 ONVIF 연결). 아직 초안 전.
+
+## 2026-12-17 오검출 2건·ACC ON 무반응 수정
+
+- TC034 (spec_v2.xlsx): 찾는 문구 `(IntDelete) DISK(INT) START OVERWRITE INIT!` -> `DISK(INT) START OVERWRITE INIT!`. 12/16 21:51 xvm508 에서 줄이 `(IntDelete) ` 뒤에서 끊겨 900초 미검출. 12/16~17 부팅 1,752회 대입: 예전 문구 1,692회, 새 문구 1,712회.
+- KI-003 (config/known_issues.yaml): `before: 30` 추가. WARNING 머리줄이 `Call trace:` 24줄 위에 있어, 전원 차단으로 스택이 잘리면 기본(앞 5줄)으로 못 맞춤(xvm508 12/17 08:22). 8회 실행 로그 대입: 제외 안 된 검출이 xvm508 Call trace 1 -> 0 만 바뀜. crx3212 커널 패닉·Call trace, vmc8pro SEGV 는 그대로 검출.
+- ACC ON 재시도 (harness/dut.py `acc_cycle`): 켠 뒤 `Loader Start` 가 30초 안에 없으면 5초 껐다 다시 켜고 한 번 더 기다림. 그래도 없으면 예전처럼 실패.
+  - 안 하는 경우: 종료 멈춤 뒤(장비가 안 꺼진 상태), ON 뒤에 로그가 한 줄이라도 온 경우(부팅 중일 수 있음).
+  - 근거: 12/16~17 전원 차단 -> Loader Start 간격 1,206회가 12초대 또는 40~55초대(Power down 줄을 놓쳐 40초 더 기다린 경우). ON 뒤 약 4초에 부팅 시작. 예외 2회(xvm508 257초 = TC010, vmc8pro 150초).
+  - 기록: `acc_cycle` 이벤트에 `on_retry`(verdict.py), 요약에 "ACC ON 무반응(다시 켬) N회" 줄과 상세 리포트 표시(report.py). 판정에서 빼지 않음.
+- 검증: 가짜 장비 5경우(정상, 첫 ON 무반응 뒤 성공, 두 번 다 무반응, Loader Start 줄만 없음, 종료 멈춤 뒤) 통과. py_compile 통과. 요약 출력은 복사본으로 확인. 실기 미확인, pytest 는 안 돌림.
+- 적용 시점: 14:24 에 시작한 반복 실행이 도는 중에 고침. 돌고 있던 실행은 예전 코드 그대로이고 다음 실행부터 새 코드.
+- 백업: `automation/backups/on_retry_ki003_tc034_20261217` (dut.py, verdict.py, report.py, known_issues.yaml, spec_v2.xlsx).

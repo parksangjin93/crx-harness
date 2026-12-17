@@ -103,6 +103,8 @@ class DutTimeout(Exception):
 ACC_OFF_RETRY_GAP_S = 2.0
 # 다시 끈 뒤 ACC Remove 를 기다리는 시간. 평소 늦게 찍히는 최대(59초)보다 길게.
 ACC_OFF_RETRY_REMOVE_TIMEOUT_S = 90.0
+# ACC 를 켰는데 부팅이 안 시작될 때, 껐다가 다시 켜기 전에 꺼 두는 시간.
+ACC_ON_RETRY_GAP_S = 5.0
 
 
 class InfraError(Exception):
@@ -692,7 +694,7 @@ class UartDut(Dut):
         restored = False
         success = False
         note = {"action": "ACC_CYCLE", "hang": False, "ok": False,
-                "off_retry": False}
+                "off_retry": False, "on_retry": False}
         self.cycle_notes.append(note)
         try:
             # 1. 자극이 먹었는지부터 확인한다.
@@ -788,9 +790,33 @@ class UartDut(Dut):
             time.sleep(self.cfg.off_settle_s)
 
             # 4. 재인가
+            t_on = self.source.now()
             self.relay.set(ch, True)
             restored = True
-            wait(self.cfg.loader_pattern, self.cfg.loader_timeout_s)
+            try:
+                wait(self.cfg.loader_pattern, self.cfg.loader_timeout_s)
+            except DutTimeout:
+                # 2026-12-17: 켰는데 부팅이 안 시작되면 한 번 껐다 다시 켠다.
+                # xvm508 12/16 17:20 TC010: 'reboot: Power down' 뒤 ACC ON 에 4분 넘게
+                # 아무 줄도 안 나오다가, 다음 TC 가 껐다 켜자 2초 뒤 부팅했다.
+                # 평소에는 ON 뒤 4초쯤에 Loader Start 가 나온다(12/16~17 1,206회).
+                # 릴레이 쪽인지 장비 쪽인지는 로그로 못 가린다. 숨기지 않고
+                # note["on_retry"] 로 남겨 요약에 횟수를 보여준다.
+                # 조건을 좁힌다:
+                #  - 종료 멈춤 뒤에는 안 한다. 장비가 안 꺼진 상태라 Loader Start 가
+                #    안 나오는 게 당연하다 (12/9 vmc8pro TC003).
+                #  - ON 뒤에 줄이 하나라도 왔으면 안 한다. 부팅 중인데 Loader Start
+                #    한 줄만 놓친 것일 수 있고, 그때 ACC 를 건드리면 부팅 중에 끄게 된다.
+                if note["hang"] or getattr(self, "_last_line_t", 0.0) >= t_on:
+                    raise
+                note["on_retry"] = True
+                print(f"[{self.cfg.name}] 경고: ACC ON 무반응 - "
+                      f"'{self.cfg.loader_pattern}' 미검출, ON 뒤 로그 없음. "
+                      f"CH{ch} 를 껐다 다시 켭니다")
+                self.relay.set(ch, False)
+                time.sleep(ACC_ON_RETRY_GAP_S)
+                self.relay.set(ch, True)
+                wait(self.cfg.loader_pattern, self.cfg.loader_timeout_s)
             try:
                 wait(self.cfg.boot_done_pattern, self.cfg.boot_timeout_s)
             except DutTimeout:
@@ -1337,6 +1363,7 @@ class UartDut(Dut):
             line = self.source.next_line(0.5)
             if not line:
                 continue
+            self._last_line_t = line.t      # acc_cycle 이 "ON 뒤에 줄이 왔는지" 볼 때 쓴다
             if self._recording:
                 self.action_buf.append(line)
                 if len(self.action_buf) > ACTION_BUF_MAX:
